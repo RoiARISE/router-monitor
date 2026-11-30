@@ -1,5 +1,5 @@
 """
-UPSTREAM_NORMAL -> UPSTREAM_SUSPECT -> UPSTREAM_DOWN -> UPSTREAM_NORMAL
+UPSTREAM_NORMAL -> UPSTREAM_DOWN -> UPSTREAM_NORMAL
 
 router_ok が True であるものの、external_ok が False の状態が
 `fail_threshold` 回連続した場合にトリガーされます。リレーの操作は行わず、
@@ -12,7 +12,6 @@ from typing import Callable, Optional
 
 class UpstreamState(str, Enum):
     NORMAL = "UPSTREAM_NORMAL"
-    SUSPECT = "UPSTREAM_SUSPECT"
     DOWN = "UPSTREAM_DOWN"
 
 
@@ -43,20 +42,20 @@ class UpstreamStateMachine:
                     if self.upstream_reboot_after_seconds > 0:
                         wait_min = max(1, self.upstream_reboot_after_seconds // 60)
                         msg = (
-                            "\u26A0\uFE0F \u30eb\u30fc\u30bf\u30fc\u306f\u751f\u5b58\u3057\u3066\u3044\u307e\u3059\u304c\u3001"
-                            f"\u5916\u90e8\u56de\u7dda\u304c\u4e0d\u901a\u3067\u3059\u3002(\u7d99\u7d9a\u6642\u306f\u7d04{wait_min}\u5206\u5f8c\u306b\u518d\u8d77\u52d5\u3092\u8a66\u884c\u3057\u307e\u3059)"
+                            "⚠️ ルーターは生存していますが、"
+                            f"外部回線が不通です。(継続時は約{wait_min}分後に再起動を試行します)"
                         )
                     else:
                         msg = (
-                            "\u26A0\uFE0F \u30eb\u30fc\u30bf\u30fc\u306f\u751f\u5b58\u3057\u3066\u3044\u307e\u3059\u304c\u3001"
-                            "\u4e0a\u6d41\u56de\u7dda\u304c\u4e0d\u901a\u3067\u3059\u3002\u518d\u8d77\u52d5\u306f\u884c\u3044\u307e\u305b\u3093\u3002"
+                            "⚠️ ルーターは生存していますが、"
+                            "上流回線が不通です。再起動は行いません。"
                         )
                     self.notify(msg)
                     self._notified = True
         elif external_ok:
             if self.state == UpstreamState.DOWN:
                 self.log("upstream_recovered")
-                self.notify("\u2705 \u4e0a\u6d41\u56de\u7dda\u304c\u5fa9\u65e7\u3057\u307e\u3057\u305f")
+                self.notify("✅ 上流回線が復旧しました")
             self.state = UpstreamState.NORMAL
             self.fail_count = 0
             self._notified = False

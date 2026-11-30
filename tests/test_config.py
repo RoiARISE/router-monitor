@@ -1,11 +1,8 @@
 import os
-import sys
 import tempfile
 from pathlib import Path
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from router_monitor.config import load_config
 
@@ -246,5 +243,58 @@ def test_session_reset_and_quiet_hours_config():
         assert config.notify.quiet_hours_enabled is True
         assert config.notify.quiet_hours_start == "00:00"
         assert config.notify.quiet_hours_end == "06:00"
+
+
+def test_missing_interval_seconds_raises_value_error():
+    broken = VALID_YAML.replace("interval_seconds: 30", "")
+    with tempfile.TemporaryDirectory() as tmp:
+        config_path = _write(tmp, "config.yaml", broken)
+        env_path = _write(tmp, ".env", VALID_ENV)
+        with pytest.raises(ValueError, match="必須の設定キーが不足しています"):
+            load_config(config_path, env_path)
+
+
+def test_load_config_does_not_mutate_os_environ():
+    with tempfile.TemporaryDirectory() as tmp:
+        config_path = _write(tmp, "config.yaml", VALID_YAML)
+        env_path = _write(tmp, ".env", VALID_ENV)
+        assert "HA_TOKEN" not in os.environ
+        load_config(config_path, env_path)
+        assert "HA_TOKEN" not in os.environ
+
+
+def test_validation_rejects_invalid_ha_quiet_hours_and_upstream_combo():
+    with tempfile.TemporaryDirectory() as tmp:
+        env_path = _write(tmp, ".env", VALID_ENV)
+
+        bad_url = VALID_YAML.replace("http://localhost:8123", "ftp://localhost:8123")
+        with pytest.raises(ValueError, match="base_url"):
+            load_config(_write(tmp, "bad_url.yaml", bad_url), env_path)
+
+        bad_retries = VALID_YAML.replace("retries: 3", "retries: 0")
+        with pytest.raises(ValueError, match="retries"):
+            load_config(_write(tmp, "bad_retries.yaml", bad_retries), env_path)
+
+        bad_qh = VALID_YAML.replace("discord_enabled: true", "discord_enabled: true\n  quiet_hours_start: '99:99'")
+        with pytest.raises(ValueError, match="quiet_hours_start"):
+            load_config(_write(tmp, "bad_qh.yaml", bad_qh), env_path)
+
+        bad_limited = VALID_YAML.replace(
+            "verify_success_required: 3",
+            "verify_success_required: 3\n  upstream_reboot_after_seconds: 0\n  upstream_reboot_after_seconds_limited: 300",
+        )
+        with pytest.raises(ValueError, match="upstream_reboot_after_seconds が 0"):
+            load_config(_write(tmp, "bad_limited.yaml", bad_limited), env_path)
+
+        null_arp = VALID_YAML.replace("arp:\n  enabled: true\n  interface: \"wlan0\"", "arp:")
+        cfg = load_config(_write(tmp, "null_arp.yaml", null_arp), env_path)
+        assert cfg.arp.enabled is False
+        assert cfg.logging.events_max_bytes == 10 * 1024 * 1024
+        assert cfg.logging.events_backup_count == 5
+        assert cfg.notify.misskey_visibility == "specified"
+
+        bad_vis = VALID_YAML.replace("misskey_enabled: false", "misskey_enabled: false\n  misskey_visibility: 'friends'")
+        with pytest.raises(ValueError, match="misskey_visibility"):
+            load_config(_write(tmp, "bad_vis.yaml", bad_vis), env_path)
 
 

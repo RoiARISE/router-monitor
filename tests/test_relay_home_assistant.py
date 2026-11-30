@@ -1,11 +1,7 @@
-import sys
-from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 import pytest
 import requests
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from router_monitor.relay.home_assistant import (
     RelayController,
@@ -192,4 +188,45 @@ def test_power_cycle_ensures_on_even_if_sleep_raises():
 
     assert any("turn_off" in c for c in calls)
     assert any("turn_on" in c for c in calls)
+
+
+def test_power_cycle_recovers_on_when_get_state_fails_after_turn_off():
+    """turn_off 送信後の get_state がタイムアウトした場合でも finally で turn_on 復旧を試行すること。"""
+    rc = make_controller(retries=1)
+    calls = []
+
+    def mock_post(url, **kwargs):
+        calls.append(url)
+        return _resp(200)
+
+    get_responses = [
+        _resp(200),                               # check_connectivity
+        requests.ReadTimeout("timed out"),        # get_state after turn_off
+        _resp(200, {"state": "on"}),              # get_state after turn_on recovery
+    ]
+
+    with patch("router_monitor.relay.home_assistant.requests.get", side_effect=get_responses), \
+         patch("router_monitor.relay.home_assistant.requests.post", side_effect=mock_post):
+        with pytest.raises(RelayOperationFailed):
+            rc.power_cycle(off_duration=30, sleep_fn=lambda s: None)
+
+    assert any("turn_off" in c for c in calls)
+    assert any("turn_on" in c for c in calls)
+
+
+def test_set_state_auth_error_raises_immediately_without_retry():
+    rc = make_controller(retries=3)
+    with patch("router_monitor.relay.home_assistant.requests.post", return_value=_resp(401)) as mock_post:
+        with pytest.raises(HomeAssistantAuthError):
+            rc._set_state("on", sleep_fn=lambda s: None)
+    assert mock_post.call_count == 1
+
+
+def test_set_state_retries_on_malformed_json():
+    rc = make_controller(retries=2)
+    bad_resp = _resp(200, {})  # missing "state" key -> KeyError
+    good_resp = _resp(200, {"state": "on"})
+    with patch("router_monitor.relay.home_assistant.requests.get", side_effect=[bad_resp, good_resp]), \
+         patch("router_monitor.relay.home_assistant.requests.post", return_value=_resp(200)):
+        rc._set_state("on", sleep_fn=lambda s: None)
 

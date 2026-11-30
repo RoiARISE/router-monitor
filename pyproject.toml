@@ -1,0 +1,19 @@
+[project]
+name = "router-monitor"
+version = "0.1.0"
+description = "TL-WR902AC Router Monitor and Auto-Recovery"
+requires-python = ">=3.9"
+dependencies = [
+    "requests>=2.31",
+    "PyYAML>=6.0",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,35 @@
+[Unit]
+Description=TL-WR902AC Router Monitor and Auto-Recovery
+After=network.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# ========================================================================
+# 以下のパス・ユーザー名を自分の環境に合わせて書き換えてください。
+# `bash setup.sh` を使うとこのテンプレートから自動生成されます。
+# ========================================================================
+
+WorkingDirectory=/path/to/router-monitor
+ExecStart=/path/to/router-monitor/.venv/bin/python3 /path/to/router-monitor/main.py --config /path/to/router-monitor/config.yaml --env /path/to/router-monitor/.env
+
+Restart=always
+RestartSec=10
+
+User=your_user
+Group=your_user
+
+# Needed for arping (ICMP/ARP raw sockets) without running as root.
+# Remove if config.arp.enabled is false.
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+
+# Hardening (optional but recommended)
+NoNewPrivileges=true
+ProtectSystem=strict
+
+ReadWritePaths=/path/to/router-monitor/data
+
+[Install]
+WantedBy=multi-user.target

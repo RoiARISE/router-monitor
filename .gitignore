@@ -3,7 +3,10 @@
 config.yaml
 
 # runtime data
-data/*.jsonl
+data/*.jsonl*
+
+# systemd backup created by setup.sh
+systemd/*.bak
 
 # python
 __pycache__/

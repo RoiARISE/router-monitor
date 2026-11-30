@@ -95,6 +95,8 @@ class RelayController:
         """エンティティの現在状態（"on" または "off"）を返す。"""
         url = f"{self.base_url}/api/states/{self.entity_id}"
         resp = requests.get(url, headers=self.headers, timeout=self.timeout)
+        if resp.status_code in (401, 403):
+            raise HomeAssistantAuthError(f"HA rejected token: HTTP {resp.status_code}")
         resp.raise_for_status()
         return resp.json()["state"]
 
@@ -107,6 +109,8 @@ class RelayController:
             json={"entity_id": self.entity_id},
             timeout=self.timeout,
         )
+        if resp.status_code in (401, 403):
+            raise HomeAssistantAuthError(f"HA rejected token: HTTP {resp.status_code}")
         resp.raise_for_status()
 
     # -- リトライ付き高レベル操作 -------------------------------------------
@@ -121,11 +125,16 @@ class RelayController:
         service = "turn_on" if target == "on" else "turn_off"
 
         last_error: Optional[Exception] = None
+        service_called = False
+        last_state: Optional[str] = None
         for attempt in range(1, self.retries + 1):
+            last_state = None
             try:
                 self._call_service(service)
+                service_called = True
                 sleep_fn(2)  # BLE の反映を待つ
                 state = self.get_state()
+                last_state = state
                 if state == target:
                     self.log(
                         "relay_set_state_succeeded",
@@ -134,7 +143,7 @@ class RelayController:
                     )
                     return
                 last_error = RuntimeError(f"state is '{state}', expected '{target}'")
-            except requests.RequestException as exc:
+            except (requests.RequestException, KeyError, ValueError) as exc:
                 last_error = exc
 
             self.log(
@@ -146,9 +155,12 @@ class RelayController:
             if attempt < self.retries:
                 sleep_fn(self.retry_interval)
 
-        raise RelayOperationFailed(
+        err = RelayOperationFailed(
             f"failed to set {self.entity_id} to '{target}' after {self.retries} attempts: {last_error}"
         )
+        err.last_state = last_state  # type: ignore[attr-defined]
+        err.service_called = service_called  # type: ignore[attr-defined]
+        raise err
 
     def ensure_on(self, sleep_fn=time.sleep) -> None:
         """プラグが OFF の場合に ON に復元する（安全弁）。"""
@@ -170,15 +182,28 @@ class RelayController:
         """
         self.check_connectivity()
         off_succeeded = False
+        needs_on_recovery = False
         try:
-            self._set_state("off", sleep_fn=sleep_fn)
+            try:
+                self._set_state("off", sleep_fn=sleep_fn)
+            except HomeAssistantAuthError:
+                raise
+            except RelayOperationFailed as exc:
+                if getattr(exc, "service_called", True) and getattr(exc, "last_state", None) != "on":
+                    needs_on_recovery = True
+                raise
+            except BaseException:
+                needs_on_recovery = True
+                raise
             off_succeeded = True
+            needs_on_recovery = True
             sleep_fn(off_duration)
         finally:
-            if off_succeeded:
+            if needs_on_recovery:
                 try:
                     self._set_state("on", sleep_fn=sleep_fn)
                 except Exception as on_exc:
                     self.log("relay_power_cycle_on_recovery_failed", error=str(on_exc))
-                    raise
+                    if off_succeeded:
+                        raise
 

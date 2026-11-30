@@ -1,10 +1,6 @@
-import sys
-from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 import requests
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from router_monitor.notify.discord import DiscordNotifier
 from router_monitor.notify.misskey import MisskeyNotifier
@@ -167,5 +163,129 @@ def test_notifier_suppresses_during_quiet_hours():
     notifier.send("daytime alert")
     assert len(sent) == 2
     assert sent[1] == "daytime alert"
+
+
+def test_misskey_visibility_from_config():
+    config = NotifyConfig(
+        discord_enabled=False,
+        misskey_enabled=True,
+        misskey_api_token="tok",
+        misskey_instance_url="https://misskey.example",
+        misskey_visibility="home",
+    )
+    notifier = Notifier.from_config(config)
+    with patch("router_monitor.notify.misskey.requests.post") as mock_post:
+        mock_post.return_value = _resp(200)
+        notifier.send("hi")
+        assert mock_post.call_args.kwargs["json"]["visibility"] == "home"
+
+
+def test_notifier_pending_max_attempts_and_per_flush_throttle():
+    from datetime import time as dtime
+
+    attempts = []
+
+    class AlwaysFailChannel:
+        def send(self, msg):
+            attempts.append(msg)
+            return False
+
+    logs = []
+    notifier = Notifier(
+        [AlwaysFailChannel()],
+        now_fn=lambda: dtime(12, 0),
+        logger=lambda ev, **kw: logs.append((ev, kw)),
+        max_pending_attempts=2,
+        clock=lambda: 100.0,
+    )
+    # 同一チャンネル向け2件を保留
+    notifier.send("msg1")
+    notifier.send("msg2")
+    assert len(attempts) == 2
+
+    # 1回の flush_pending では同一失敗チャンネルは先頭1件だけ試行（連続エラー時は早期スキップ）
+    assert notifier.flush_pending() == 0
+    assert len(attempts) == 3  # +1 ("msg1")
+
+    # もう一度失敗で msg1 は max_attempts=2 に到達し破棄される
+    assert notifier.flush_pending() == 0
+    assert any(ev == "pending_notifications_dropped" and kw["max_attempts"] == 1 for ev, kw in logs)
+
+
+def test_notifier_pending_ttl_and_quiet_hours_respect():
+    from datetime import time as dtime
+
+    now_sec = [100.0]
+    current_time = [dtime(12, 0)]
+    should_fail = [True]
+    delivered = []
+
+    class FlakyChannel:
+        def send(self, msg):
+            if should_fail[0]:
+                return False
+            delivered.append(msg)
+            return True
+
+    logs = []
+    notifier = Notifier(
+        [FlakyChannel()],
+        quiet_hours_enabled=True,
+        quiet_hours_start="23:00",
+        quiet_hours_end="07:00",
+        now_fn=lambda: current_time[0],
+        logger=lambda ev, **kw: logs.append((ev, kw)),
+        pending_ttl_seconds=60.0,
+        clock=lambda: now_sec[0],
+    )
+
+    notifier.send("regular")
+    notifier.send("forced", force=True)
+    should_fail[0] = False
+
+    # 夜間時間帯は force=True のみ再送し、通常通知は保留維持
+    current_time[0] = dtime(2, 0)
+    assert notifier.flush_pending() == 1
+    assert delivered == ["forced"]
+
+    # TTL 超過後は期限切れ破棄される
+    now_sec[0] = 200.0
+    assert notifier.flush_pending() == 0
+    assert any(ev == "pending_notifications_dropped" and kw["expired"] == 1 for ev, kw in logs)
+
+
+def test_notifier_queues_failed_delivery_and_flushes_on_recovery():
+    from datetime import time as dtime
+
+    should_fail = [True]
+    delivered = []
+
+    class FlakyChannel:
+        def send(self, msg):
+            if should_fail[0]:
+                return False
+            delivered.append(msg)
+            return True
+
+    logs = []
+    notifier = Notifier(
+        [FlakyChannel()],
+        quiet_hours_enabled=True,
+        quiet_hours_start="23:00",
+        quiet_hours_end="07:00",
+        now_fn=lambda: dtime(12, 0),
+        logger=lambda ev, **kw: logs.append((ev, kw)),
+    )
+
+    notifier.send("rebooted during outage")
+    assert delivered == []
+    assert notifier.flush_pending() == 0  # まだ復旧していない
+
+    should_fail[0] = False
+    flushed = notifier.flush_pending()
+    assert flushed == 1
+    assert delivered == ["rebooted during outage"]
+    assert notifier.flush_pending() == 0
+    assert any(ev == "pending_notifications_flushed" for ev, _ in logs)
 
 
