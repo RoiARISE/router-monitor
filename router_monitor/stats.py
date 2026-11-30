@@ -4,13 +4,12 @@ reboots.jsonl イベントログから、再起動の統計情報（本日 / 今
 再計算されます。
 """
 
-import json
 from datetime import datetime
-from typing import Dict
+from typing import Dict, Optional
 from router_monitor.logging_utils import read_jsonl_reverse_iter
 
 
-def get_reboot_stats(reboots_path: str, now: datetime = None) -> Dict[str, int]:
+def get_reboot_stats(reboots_path: str, now: Optional[datetime] = None) -> Dict[str, int]:
     now = now or datetime.now().astimezone()
     today_str = now.strftime("%Y-%m-%d")
     month_str = now.strftime("%Y-%m")
@@ -22,7 +21,9 @@ def get_reboot_stats(reboots_path: str, now: datetime = None) -> Dict[str, int]:
     # reboots.jsonl はファイルサイズが小さいため全件走査でも問題ないが、
     # 逆順で読み込むことで新しい順に処理できる（今回は単なるカウントなので結果は同じ）
     for entry in read_jsonl_reverse_iter(reboots_path):
-        ts = entry.get("timestamp", "")
+        ts = entry.get("timestamp")
+        if not isinstance(ts, str):
+            ts = ""
         total_count += 1
         if ts.startswith(today_str):
             today_count += 1
@@ -36,7 +37,7 @@ def format_stats_message(stats: Dict[str, int]) -> str:
     return f"本日: {stats['today']}回 / 今月: {stats['month']}回 / 総計: {stats['total']}回"
 
 
-def get_daily_ping_stats(events_path: str, date: datetime = None) -> Dict[str, int]:
+def get_daily_ping_stats(events_path: str, date: Optional[datetime] = None) -> Dict[str, int]:
     """
     指定日の ping_cycle イベントを集計して通信安定性を返す。
 
@@ -55,7 +56,9 @@ def get_daily_ping_stats(events_path: str, date: datetime = None) -> Dict[str, i
     external_false = 0
 
     for entry in read_jsonl_reverse_iter(events_path):
-        ts = entry.get("timestamp", "")
+        ts = entry.get("timestamp")
+        if not isinstance(ts, str) or len(ts) < 10:
+            continue
         # ts format: YYYY-MM-DDTHH:MM:SS
         ts_date = ts[:10]
 

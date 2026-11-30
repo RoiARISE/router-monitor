@@ -87,7 +87,7 @@ for cmd in python3 python; do
         ver=$("$cmd" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+' | head -1)
         major=$(echo "$ver" | cut -d. -f1)
         minor=$(echo "$ver" | cut -d. -f2)
-        if [ "$major" -ge 3 ] && [ "$minor" -ge 9 ]; then
+        if [ "$major" -gt 3 ] || { [ "$major" -eq 3 ] && [ "$minor" -ge 9 ]; }; then
             PYTHON_CMD="$cmd"
             ok "Python $("$cmd" --version 2>&1) が使用されます"
             break
@@ -177,28 +177,36 @@ if [ "$SKIP_SYSTEMD" = true ]; then
     skip "--skip-systemd が指定されたため systemd の設定をスキップします"
 else
     SERVICE_FILE="systemd/router-monitor.service"
+    SERVICE_TEMPLATE="systemd/router-monitor.service.example"
     CURRENT_USER="$(whoami)"
     CURRENT_DIR="$SCRIPT_DIR"
+    EXPECTED_EXEC="${CURRENT_DIR}/.venv/bin/python3 ${CURRENT_DIR}/main.py --config ${CURRENT_DIR}/config.yaml --env ${CURRENT_DIR}/.env"
+
+    if [ ! -f "$SERVICE_FILE" ] && [ -f "$SERVICE_TEMPLATE" ]; then
+        cp "$SERVICE_TEMPLATE" "$SERVICE_FILE"
+        ok "${SERVICE_TEMPLATE} から ${SERVICE_FILE} を作成しました"
+    fi
 
     if [ ! -f "$SERVICE_FILE" ]; then
         warn "systemd/router-monitor.service が見つかりませんでした（スキップ）"
     else
         # サービスファイル内のパスを現在の環境に合わせて置換
         # 既存のパス（/path/to/... 等）を現在のパスに置換する
-        ORIGINAL_WORKDIR=$(grep 'WorkingDirectory=' "$SERVICE_FILE" | sed 's/WorkingDirectory=//')
-        ORIGINAL_USER=$(grep '^User=' "$SERVICE_FILE" | sed 's/User=//')
+        ORIGINAL_WORKDIR=$(grep '^WorkingDirectory=' "$SERVICE_FILE" | sed 's/^WorkingDirectory=//' || true)
+        ORIGINAL_USER=$(grep '^User=' "$SERVICE_FILE" | sed 's/^User=//' || true)
+        ORIGINAL_EXEC=$(grep '^ExecStart=' "$SERVICE_FILE" | sed 's/^ExecStart=//' || true)
 
-        if [ "$ORIGINAL_WORKDIR" = "$CURRENT_DIR" ] && [ "$ORIGINAL_USER" = "$CURRENT_USER" ]; then
+        if [ "$ORIGINAL_WORKDIR" = "$CURRENT_DIR" ] && [ "$ORIGINAL_USER" = "$CURRENT_USER" ] && [ "$ORIGINAL_EXEC" = "$EXPECTED_EXEC" ]; then
             skip "systemd サービスファイルはすでに現在の環境に合わせて設定されています"
         else
             # バックアップを作成してから置換
             cp "$SERVICE_FILE" "${SERVICE_FILE}.bak"
             sed -i \
-                -e "s|WorkingDirectory=.*|WorkingDirectory=${CURRENT_DIR}|g" \
-                -e "s|ExecStart=/usr/bin/python3 .*|ExecStart=${CURRENT_DIR}/.venv/bin/python3 ${CURRENT_DIR}/main.py --config ${CURRENT_DIR}/config.yaml --env ${CURRENT_DIR}/.env|g" \
+                -e "s|^WorkingDirectory=.*|WorkingDirectory=${CURRENT_DIR}|g" \
+                -e "s|^ExecStart=.*|ExecStart=${EXPECTED_EXEC}|g" \
                 -e "s|^User=.*|User=${CURRENT_USER}|g" \
                 -e "s|^Group=.*|Group=${CURRENT_USER}|g" \
-                -e "s|ReadWritePaths=.*|ReadWritePaths=${CURRENT_DIR}/data|g" \
+                -e "s|^ReadWritePaths=.*|ReadWritePaths=${CURRENT_DIR}/data|g" \
                 "$SERVICE_FILE"
             ok "systemd/router-monitor.service のパスを現在の環境に合わせて更新しました"
             info "  バックアップ: ${SERVICE_FILE}.bak"

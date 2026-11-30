@@ -10,11 +10,8 @@ RelayController の実機テストスクリプト。
 
 import argparse
 import sys
-from pathlib import Path
 
-# プロジェクトルートを sys.path に追加
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
+from router_monitor.cli_utils import add_config_args
 from router_monitor.config import load_config
 from router_monitor.relay.home_assistant import (
     RelayController,
@@ -25,13 +22,8 @@ from router_monitor.relay.home_assistant import (
 
 
 def main() -> int:
-    project_root = Path(__file__).resolve().parent
-    default_config = str(project_root / "config.yaml")
-    default_env = str(project_root / ".env")
-
     parser = argparse.ArgumentParser(description="RelayController 実機テスト")
-    parser.add_argument("--config", default=default_config)
-    parser.add_argument("--env", default=default_env)
+    add_config_args(parser)
     parser.add_argument(
         "--off-duration",
         type=int,

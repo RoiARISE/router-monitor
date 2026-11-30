@@ -32,6 +32,7 @@ home_assistant:
 notify:
   discord_enabled: true
   misskey_enabled: false
+  misskey_visibility: "specified"  # public / home / followers / specified
   quiet_hours_enabled: true  # 夜間の睡眠を妨げないよう即時通知を抑制
   quiet_hours_start: "23:00"
   quiet_hours_end: "07:00"
@@ -39,6 +40,8 @@ notify:
 logging:
   events_path: "data/events.jsonl"
   reboots_path: "data/reboots.jsonl"
+  events_max_bytes: 10485760   # 10MB を超えたらローテーション (0 で無効)
+  events_backup_count: 5       # ローテーション保持世代数
 
 arp:
   # ARPチェックは診断目的のみです。ここでの失敗が再起動の判断に

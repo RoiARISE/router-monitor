@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# Realtek Bluetooth USB アダプタ (0bda:b85b) の USB 自動サスペンドを無効化するスクリプト
+# Bluetooth USB アダプタ（デフォルト: Realtek 0bda:b85b）の USB 自動サスペンドを無効化するスクリプト
 
 set -euo pipefail
 
+VENDOR_ID="${1:-0bda}"
+PRODUCT_ID="${2:-b85b}"
+
 if [ "$EUID" -ne 0 ]; then
   echo "Error: このスクリプトは sudo で実行してください。" >&2
-  echo "Usage: sudo bash $0" >&2
+  echo "Usage: sudo bash $0 [VENDOR_ID PRODUCT_ID]" >&2
   exit 1
 fi
 
-echo "==> 恒久的な udev ルールを作成中 (/etc/udev/rules.d/50-bt-no-autosuspend.rules)..."
-cat << 'EOF' > /etc/udev/rules.d/50-bt-no-autosuspend.rules
-# Disable USB autosuspend for Realtek Bluetooth adapter to prevent dropouts
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="b85b", TEST=="power/control", ATTR{power/control}="on"
+echo "==> 恒久的な udev ルールを作成中 (/etc/udev/rules.d/50-bt-no-autosuspend.rules, ${VENDOR_ID}:${PRODUCT_ID})..."
+cat << EOF > /etc/udev/rules.d/50-bt-no-autosuspend.rules
+# Disable USB autosuspend for Bluetooth adapter to prevent dropouts
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="${VENDOR_ID}", ATTR{idProduct}=="${PRODUCT_ID}", TEST=="power/control", ATTR{power/control}="on"
 EOF
 
 echo "==> udev ルールを再読み込み中..."
@@ -25,7 +28,7 @@ for d in /sys/bus/usb/devices/*; do
   if [ -f "$d/idVendor" ] && [ -f "$d/idProduct" ]; then
     v=$(cat "$d/idVendor")
     p=$(cat "$d/idProduct")
-    if [ "$v" = "0bda" ] && [ "$p" = "b85b" ]; then
+    if [ "$v" = "$VENDOR_ID" ] && [ "$p" = "$PRODUCT_ID" ]; then
       FOUND=1
       echo "on" > "$d/power/control"
       echo "  - $d: power/control = $(cat "$d/power/control")"

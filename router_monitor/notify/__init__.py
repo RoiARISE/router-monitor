@@ -10,13 +10,29 @@
 """
 
 import logging
+import time
+from dataclasses import dataclass
 from datetime import datetime, time as dtime
-from typing import List, Optional
+from typing import Any, Callable, List, Optional, Protocol, Sequence
 
 from router_monitor.notify.discord import DiscordNotifier
 from router_monitor.notify.misskey import MisskeyNotifier
 
 _log = logging.getLogger(__name__)
+
+
+class NotificationChannel(Protocol):
+    def send(self, message: str) -> Any:
+        ...
+
+
+@dataclass
+class _PendingItem:
+    channel: Any
+    message: str
+    force: bool
+    created_at: float
+    attempts: int = 0
 
 
 def is_in_quiet_hours(current_time: dtime, start_str: str, end_str: str) -> bool:
@@ -26,7 +42,8 @@ def is_in_quiet_hours(current_time: dtime, start_str: str, end_str: str) -> bool
         eh, em = map(int, end_str.split(":"))
         start = dtime(sh, sm)
         end = dtime(eh, em)
-    except Exception:
+    except Exception as exc:
+        _log.warning("quiet_hours の時刻形式が不正です (%r - %r): %s", start_str, end_str, exc)
         return False
 
     if start <= end:
@@ -39,19 +56,28 @@ def is_in_quiet_hours(current_time: dtime, start_str: str, end_str: str) -> bool
 class Notifier:
     def __init__(
         self,
-        channels: List,
+        channels: Sequence[NotificationChannel],
         quiet_hours_enabled: bool = False,
         quiet_hours_start: str = "23:00",
         quiet_hours_end: str = "07:00",
         now_fn=None,
         logger=None,
+        max_pending: int = 20,
+        max_pending_attempts: int = 5,
+        pending_ttl_seconds: float = 3600.0,
+        clock: Optional[Callable[[], float]] = None,
     ):
-        self._channels = channels
+        self._channels = list(channels)
         self.quiet_hours_enabled = quiet_hours_enabled
         self.quiet_hours_start = quiet_hours_start
         self.quiet_hours_end = quiet_hours_end
         self.now_fn = now_fn or (lambda: datetime.now().astimezone().time())
         self.logger = logger or (lambda event, **kw: None)
+        self.max_pending = max_pending
+        self.max_pending_attempts = max_pending_attempts
+        self.pending_ttl_seconds = pending_ttl_seconds
+        self.clock = clock or time.monotonic
+        self._pending: List[_PendingItem] = []
 
     @classmethod
     def from_config(cls, notify_config, logger=None):
@@ -79,6 +105,7 @@ class Notifier:
                         notify_config.misskey_instance_url,
                         notify_config.misskey_api_token,
                         logger=logger,
+                        default_visibility=getattr(notify_config, "misskey_visibility", "specified"),
                     )
                 )
             else:
@@ -94,6 +121,21 @@ class Notifier:
             quiet_hours_end=getattr(notify_config, "quiet_hours_end", "07:00"),
             logger=logger,
         )
+
+    def _enqueue_pending(self, channel: Any, message: str, *, force: bool = False) -> None:
+        if self.max_pending <= 0:
+            return
+        self._pending.append(
+            _PendingItem(
+                channel=channel,
+                message=message,
+                force=force,
+                created_at=self.clock(),
+                attempts=0,
+            )
+        )
+        if len(self._pending) > self.max_pending:
+            self._pending = self._pending[-self.max_pending:]
 
     def send(self, message: str, force: bool = False) -> None:
         """全チャンネルにメッセージを送信する。quiet_hours 中は force=True でない限り抑制する。"""
@@ -111,9 +153,68 @@ class Notifier:
 
         for channel in self._channels:
             try:
-                channel.send(message)
+                result = channel.send(message)
+                if result is False:
+                    self._enqueue_pending(channel, message, force=force)
             except Exception as exc:
                 _log.exception("通知チャンネル %s で予期せぬエラーが発生しました: %s", channel, exc)
+                self._enqueue_pending(channel, message, force=force)
+
+    def flush_pending(self) -> int:
+        """送信失敗で保留中の通知を再送する。成功した件数を返す。"""
+        if not self._pending:
+            return 0
+        now = self.clock()
+        in_quiet = self.quiet_hours_enabled and is_in_quiet_hours(
+            self.now_fn(), self.quiet_hours_start, self.quiet_hours_end
+        )
+        still_pending: List[_PendingItem] = []
+        failed_channel_ids: set = set()
+        delivered = 0
+        dropped_expired = 0
+        dropped_max_attempts = 0
+
+        for item in self._pending:
+            if self.pending_ttl_seconds > 0 and (now - item.created_at) >= self.pending_ttl_seconds:
+                dropped_expired += 1
+                continue
+            if in_quiet and not item.force:
+                still_pending.append(item)
+                continue
+            if id(item.channel) in failed_channel_ids:
+                still_pending.append(item)
+                continue
+
+            try:
+                result = item.channel.send(item.message)
+                if result is False:
+                    item.attempts += 1
+                    failed_channel_ids.add(id(item.channel))
+                    if item.attempts < self.max_pending_attempts:
+                        still_pending.append(item)
+                    else:
+                        dropped_max_attempts += 1
+                else:
+                    delivered += 1
+            except Exception as exc:
+                _log.debug("保留通知の再送に失敗しました (%s): %s", item.channel, exc)
+                item.attempts += 1
+                failed_channel_ids.add(id(item.channel))
+                if item.attempts < self.max_pending_attempts:
+                    still_pending.append(item)
+                else:
+                    dropped_max_attempts += 1
+
+        self._pending = still_pending
+        if dropped_expired > 0 or dropped_max_attempts > 0:
+            self.logger(
+                "pending_notifications_dropped",
+                expired=dropped_expired,
+                max_attempts=dropped_max_attempts,
+            )
+        if delivered > 0:
+            self.logger("pending_notifications_flushed", count=delivered)
+        return delivered
 
     def as_notifier_fn(self):
         """ステートマシンが期待する `notifier: Callable` シグネチャ

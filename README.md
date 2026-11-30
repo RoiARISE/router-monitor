@@ -11,16 +11,17 @@
 ## 主な機能
 
 - **死活監視 (Ping/ARP)**
-  - ルーター自身（LAN）と外部のパブリックDNS（1.1.1.1や8.8.8.8など）へPingを打ち、インターネットへの疎通を確認します。
+  - ルーター自身（LAN）と外部のパブリックDNS（1.1.1.1や8.8.8.8など）へPingを打ち、疎通の成否に加えて RTT（応答時間 ms）も記録します。
 - **自動復旧・電源制御 (Home Assistant連携)**
   - ネットワークの切断が設定されたしきい値（例：6回連続失敗）に達すると、Home Assistantを介してスマートプラグ（例: SwitchBot プラグミニ）をオフ・オンし、ルーターを強制再起動させます。
+  - `SIGTERM` / `SIGINT` 受信時は実行中の電源サイクルが完了してから安全に終了するため、サービス停止時に電源 OFF のまま放置されません。
 - **高度な状態管理 (ステートマシン)**
   - 再起動ループを防ぐための「再起動ロック（`reboot_lock_seconds`）」や、起動完了を待つ「クールダウン（`cooldown_seconds`）」、復旧の確実性を確認する「復旧検証（`verify_success_required`）」など、厳密なステートマシンで状態を管理します。最大リトライ回数を超えた場合は、再起動を一時停止して通知のみを行います。
 - **通知・レポート (Discord / Misskey)**
-  - 障害検知、再起動の実行、復旧の成功/失敗時にリアルタイムで通知を送信します。
-  - 毎日、前日のPing成功率や再起動回数をまとめた「日次安定性レポート」を送信します。
+  - 障害検知、再起動の実行、復旧の成功/失敗時にリアルタイムで通知を送信します。回線断などで送信に失敗した通知はメモリ上に保留され、外部疎通の回復時に自動で再送されます。
+  - 毎日、前日のPing成功率や再起動回数をまとめた「日次安定性レポート」を送信します（0時跨ぎでサービスが再起動していた場合も起動時に未送信分を補完します）。
 - **ログと統計**
-  - すべてのイベントや再起動の記録を JSON Lines 形式（`events.jsonl`, `reboots.jsonl`）で保存し、障害の分析や日次レポートの生成に使用します。
+  - すべてのイベントや再起動の記録を JSON Lines 形式（`events.jsonl`, `reboots.jsonl`）で保存し、障害の分析や日次レポートの生成に使用します。`events.jsonl` はサイズ上限に応じて自動で世代ローテーションされます。
 
 ---
 
@@ -163,9 +164,13 @@ MISSKEY_INSTANCE_URL=
 | `home_assistant.entity_id` | 操作するスマートプラグのエンティティID |
 | `home_assistant.request_timeout_seconds` | Home Assistant へのリクエストタイムアウト秒数（Bluetoothプラグ考慮で35推奨） |
 | `notify.discord_enabled` | Discord通知を有効にするか（true/false） |
+| `notify.misskey_enabled` | Misskey通知を有効にするか（true/false） |
+| `notify.misskey_visibility` | Misskeyノートの公開範囲（`public` / `home` / `followers` / `specified`、デフォルト `specified`） |
 | `notify.quiet_hours_enabled` | 夜間（睡眠時間帯）の即時通知を抑制するか（true/false、デフォルトtrue） |
 | `notify.quiet_hours_start` | 夜間通知抑制の開始時刻（例: "23:00"） |
 | `notify.quiet_hours_end` | 夜間通知抑制の終了時刻（例: "07:00"） |
+| `logging.events_max_bytes` | `events.jsonl` のローテーション上限サイズ（バイト、デフォルト 10485760 = 10MB、0で無効） |
+| `logging.events_backup_count` | ローテーション済みイベントログの保持世代数（デフォルト 5） |
 
 #### 3. データディレクトリの作成
 
@@ -227,9 +232,11 @@ python3 check_env.py --quiet
 
 ### サービスファイルの編集
 
-まず `systemd/router-monitor.service` を自分の環境に合わせて編集します。
+まずテンプレート `systemd/router-monitor.service.example` をコピーして `systemd/router-monitor.service` を作成し、自分の環境に合わせて編集します（`bash setup.sh` を使った場合は自動生成・自動置換されます）。
 
 ```bash
+cp systemd/router-monitor.service.example systemd/router-monitor.service
+
 # 自分のユーザー名を確認
 whoami
 
@@ -244,8 +251,8 @@ pwd
 # ↓ このディレクトリのパスを「pwd の出力結果」に書き換える
 WorkingDirectory=/home/username/router_reboot_system/router-monitor
 
-# ↓ 2箇所ある /home/username/... を自分の環境のパスに書き換える
-ExecStart=/usr/bin/python3 /home/username/router_reboot_system/router-monitor/main.py \
+# ↓ 仮想環境の python3 と各ファイルの絶対パスを自分の環境に書き換える
+ExecStart=/home/username/router_reboot_system/router-monitor/.venv/bin/python3 /home/username/router_reboot_system/router-monitor/main.py \
     --config /home/username/router_reboot_system/router-monitor/config.yaml \
     --env /home/username/router_reboot_system/router-monitor/.env
 
@@ -258,7 +265,7 @@ ReadWritePaths=/home/username/router_reboot_system/router-monitor/data
 ```
 
 > [!TIP]
-> `setup.sh` を使った場合、このパス置換は自動で行われます（sudo が必要な `cp` と `systemctl` の部分のみ手動）。
+> `setup.sh` を使った場合、テンプレートからの生成とパス置換は自動で行われます（sudo が必要な `cp` と `systemctl` の部分のみ手動）。
 
 ### サービスの有効化と起動
 
@@ -337,8 +344,8 @@ python3 dashboard.py --port 9000     # ポートを変更する場合
 
 **表示内容：**
 - サマリーカード：累計・今日の再起動回数 / 今日の安定性 / 監視回数
-- イベントログ：色分けされた直近のイベント（`ping_cycle` は切替ボタンで表示）
-- 再起動履歴：日時・試行回数・OFF 時間の一覧
+- イベントログ：色分けされた直近のイベントと Ping RTT（`ping_cycle` は切替ボタンで表示）
+- 再起動履歴：日時・試行回数・OFF 時間・理由の一覧
 - 自動更新：30 秒ごとに自動リフレッシュ
 
 ---
@@ -437,13 +444,19 @@ mkdir -p data
 - `check_env.py`: 起動前に設定の問題を検出するチェックツール。
 - `query.py`: CLIログ照会ツール（カラー対応）。
 - `dashboard.py`: ブラウザで確認できる Web ダッシュボード。
+- `pyproject.toml`: パッケージ情報および `pytest` 設定。
 - `config.yaml` / `.env`: 設定ファイル。
+- `systemd/router-monitor.service.example`: systemd サービスファイルのテンプレート。
 - `router_monitor/`: アプリケーションのコアロジック。
   - `config.py`: 設定ファイルの読み込みとバリデーション。
-  - `checkers.py`: PingおよびARPによる疎通確認処理。
+  - `checkers.py`: Ping（RTT計測含む）およびARPによる疎通確認処理。
+  - `events.py`: イベント種別・再起動理由のメタデータ定義。
+  - `cli_utils.py`: CLI共通の引数・カラー・表示幅ヘルパー。
+  - `logging_utils.py`: JSON Lines ログ出力・ローテーション・逆順読み込み。
   - `state_machines/`: 障害検知や再起動のステートマシン（状態遷移）ロジック。
   - `relay/`: Home Assistant API経由でのスマートプラグ制御処理。
-  - `notify/`: Discord/Misskeyへの通知送信処理。
+  - `notify/`: Discord/Misskeyへの通知送信・保留再送処理。
   - `stats.py`: JSON Linesログからの日次レポートや再起動統計の生成処理。
+  - `web/index.html`: Web ダッシュボード用 HTML テンプレート。
 - `data/`: `events.jsonl` や `reboots.jsonl` などのログデータが保存されます。
 - `tests/`: ユニットテスト群。`python3 -m pytest tests/` で実行できます。

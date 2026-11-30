@@ -21,7 +21,9 @@ retry_count は ROUTER_NORMAL に戻ったときのみリセットされます�
 
 import time
 from enum import Enum
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
+
+_UNSET = object()
 
 
 class RouterState(str, Enum):
@@ -91,55 +93,71 @@ class RouterStateMachine:
         self.reboot_reason: str = "router_unresponsive"
         # 障害セッション開始時刻
         self._session_start_time: Optional[float] = None
+        # 1回の tick 内での connectivity() 重複呼び出しを避けるためのキャッシュ
+        self._tick_connectivity: Any = _UNSET
+
+    def _get_connectivity(self) -> Optional[str]:
+        if self._tick_connectivity is _UNSET:
+            self._tick_connectivity = self.connectivity()
+        return self._tick_connectivity
 
     def _effective_upstream_wait(self) -> float:
         """NM が「？」(limited) のときは短縮待ち時間を、それ以外は通常待ち時間を返す。"""
-        conn = self.connectivity()
+        conn = self._get_connectivity()
         if conn == "limited" and self.upstream_reboot_after_seconds_limited > 0:
             return float(self.upstream_reboot_after_seconds_limited)
         return float(self.upstream_reboot_after_seconds)
 
     # -- public API -----------------------------------------------------
 
-    def tick(self, router_ok: bool, external_ok: bool) -> None:
+    def tick(self, router_ok: bool, external_ok: bool, *, connectivity: Any = _UNSET) -> None:
         """監視サイクルごとに 1回呼び出され、最新の ping 結果を受け取ります。"""
         if external_ok:
             self._external_down_since = None
         elif self._external_down_since is None:
             self._external_down_since = self.clock()
 
-        handler = getattr(self, f"_handle_{self.state.name.lower()}", None)
-        if handler is None:
-            raise RuntimeError(f"no handler for state {self.state}")
-        handler(router_ok, external_ok)
+        self._tick_connectivity = connectivity
+        try:
+            handler = getattr(self, f"_handle_{self.state.name.lower()}", None)
+            if handler is None:
+                raise RuntimeError(f"no handler for state {self.state}")
+            handler(router_ok, external_ok)
+        finally:
+            self._tick_connectivity = _UNSET
 
     # -- state handlers ---------------------------------------------------
 
     def _handle_normal(self, router_ok: bool, external_ok: bool) -> None:
         # 外部のみ不通が長時間継続しているかチェック (上流/WAN不通による再起動トリガー)
-        effective_wait = self._effective_upstream_wait()
         if (
             self.upstream_reboot_after_seconds > 0
             and self._external_down_since is not None
-            and (self.clock() - self._external_down_since) >= effective_wait
-            and self.host_link_ok()
         ):
-            self.reboot_reason = "upstream_prolonged"
-            self.log(
-                "upstream_prolonged_outage_detected",
-                elapsed_seconds=round(self.clock() - self._external_down_since, 1),
-                effective_wait=effective_wait,
-                connectivity=self.connectivity(),
-            )
-            self._enter_down()
-            return
+            effective_wait = self._effective_upstream_wait()
+            if (
+                (self.clock() - self._external_down_since) >= effective_wait
+                and self.host_link_ok()
+            ):
+                self.reboot_reason = "upstream_prolonged"
+                self.log(
+                    "upstream_prolonged_outage_detected",
+                    elapsed_seconds=round(self.clock() - self._external_down_since, 1),
+                    effective_wait=effective_wait,
+                    connectivity=self._get_connectivity(),
+                )
+                self._enter_down()
+                return
 
         # NOTE: ここで fail_threshold に達した場合は DOWN の確定のみを行います。
         # 実際の電源サイクル要求は「次の tick」で _handle_down() 内で行われます。
         # これにより、POWER_CYCLE_REQUEST の設計通り「DOWN の確定」と
         # 「電源サイクル要求」を、2つの別々のイベントとしてログに記録できます。
         if router_ok and external_ok:
-            self.fail_count = 0
+            if self.retry_count > 0 or self.relay_fail_count > 0:
+                self._enter_normal()
+            else:
+                self.fail_count = 0
             return
         if not router_ok and not external_ok:
             self.fail_count += 1
@@ -169,10 +187,11 @@ class RouterStateMachine:
         # ルーター自身は応答しているが外部が不通の場合（上流回線の障害）：
         # 上流長時間不通による再起動フラグ（reboot_reason == "upstream_prolonged"）が
         # 立っていない限りは、ルーター自体の再起動は行わず NORMAL へ戻る。
+        # ただし外部はまだ不通のため、復旧通知は出さずセッション状態と _external_down_since を維持する。
         if router_ok and not external_ok:
             if self.reboot_reason != "upstream_prolonged":
                 self.log("router_up_but_upstream_down_cancelling_power_cycle")
-                self._enter_normal()
+                self._cancel_down_to_normal()
                 return
 
         if self.retry_limit_reached:
@@ -196,12 +215,13 @@ class RouterStateMachine:
         elapsed = self.clock() - self._power_cycle_request_since
         if elapsed >= self.cooldown_seconds:
             self.log("power_cycle_request_timed_out", elapsed_seconds=round(elapsed, 1))
-            self.retry_count += 1
+            # 電源操作自体は実行されていないため retry_count ではなく relay_fail_count を加算する
+            self.relay_fail_count += 1
             self._power_cycle_request_since = None
             self._enter_failed()
 
     def _handle_power_cycle_wait(self, router_ok: bool, external_ok: bool) -> None:
-        if self.clock() >= self._cooldown_until:
+        if self._cooldown_until is None or self.clock() >= self._cooldown_until:
             self.state = RouterState.VERIFYING
             self.verify_success_count = 0
             self.verify_fail_count = 0
@@ -235,7 +255,7 @@ class RouterStateMachine:
             # FAILED 状態の間にネットワークが自然に回復した場合
             self._enter_normal()
             return
-        if self.clock() - self._failed_since >= self.failed_resume_seconds:
+        if self._failed_since is None or (self.clock() - self._failed_since >= self.failed_resume_seconds):
             # session_reset_seconds 経過している場合は retry_count をリセットして再試行を可能にする
             if (
                 self.session_reset_seconds > 0
@@ -319,8 +339,20 @@ class RouterStateMachine:
             self.notify(f"🚨 ルーター復旧失敗(電源操作{self.retry_count}回試行済み)")
             self._failed_notified = True
 
+    def _cancel_down_to_normal(self) -> None:
+        """上流障害への切り替わり等で DOWN から電源サイクルを中止し NORMAL へ戻る。
+        外部回線はまだ不通のため、復旧通知は出さずセッション状態と _external_down_since を保持する。"""
+        self.state = RouterState.NORMAL
+        self.fail_count = 0
+        self.verify_success_count = 0
+        self.verify_fail_count = 0
+        self.reboot_reason = "router_unresponsive"
+
     def _enter_normal(self) -> None:
-        was_failing = self.retry_count > 0 or self.relay_fail_count > 0
+        retries = self.retry_count
+        relay_fails = self.relay_fail_count
+        was_failing = retries > 0 or relay_fails > 0
+
         self.state = RouterState.NORMAL
         self.fail_count = 0
         self.verify_success_count = 0
@@ -330,10 +362,18 @@ class RouterStateMachine:
         self._external_down_since = None
         self._session_start_time = None
         self.relay_fail_count = 0
-        if was_failing:
-            self.log("failure_session_closed", total_retries=self.retry_count)
-            self.notify(f"✅ ルーターを再起動しました（{self.retry_count}回目でネット安定を確認）")
         self.retry_count = 0
+
+        if was_failing:
+            self.log(
+                "failure_session_closed",
+                total_retries=retries,
+                relay_fail_count=relay_fails,
+            )
+            if retries > 0:
+                self.notify(f"✅ ルーターを再起動しました（{retries}回目でネット安定を確認）")
+            else:
+                self.notify("✅ 通信の自然回復を確認しました（電源再起動は未実行）")
 
     # -- convenience ---------------------------------------------------
 

@@ -1,8 +1,3 @@
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
 from router_monitor.state_machines.router_sm import RouterStateMachine, RouterState
 
 
@@ -602,3 +597,111 @@ def test_session_reset_after_sustained_outage():
     sm.perform_power_cycle()
     assert relay.calls == 2
     assert sm.retry_count == 1
+
+
+def test_down_cancel_to_normal_does_not_notify_stability_or_reset_external_timer():
+    """再起動後に VERIFYING タイムアウト → DOWN → router_ok=True, external_ok=False で
+    電源サイクルを中止した際、外部不通のまま『ネット安定を確認』と誤通知されず、
+    _external_down_since と retry_count が維持されること。"""
+    notifications = []
+    clock = FakeClock()
+    sm, _ = make_sm(
+        clock=clock,
+        fail_threshold=2,
+        cooldown_seconds=10,
+        reboot_lock_seconds=10,
+        upstream_reboot_after_seconds=600,
+        notifier=lambda msg: notifications.append(msg),
+    )
+
+    run_failures(sm, 2)
+    sm.tick(router_ok=False, external_ok=False)  # DOWN -> PCR
+    sm.perform_power_cycle()
+    assert sm.retry_count == 1
+
+    clock.advance(15)
+    sm.tick(router_ok=False, external_ok=False)  # WAIT -> VERIFYING
+    sm.tick(router_ok=False, external_ok=False)  # verify fail 1
+    sm.tick(router_ok=False, external_ok=False)  # verify fail 2 -> DOWN
+
+    assert sm.state == RouterState.DOWN
+    assert sm._external_down_since is not None
+    saved_down_since = sm._external_down_since
+
+    # ルーターだけ応答して外部は依然不通 -> 電源サイクル中止して NORMAL へ
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.NORMAL
+    assert sm._external_down_since == saved_down_since
+    assert sm.retry_count == 1
+    assert not any("ネット安定" in m for m in notifications)
+
+    # 実際に外部も回復したタイミングで初めてセッション終了・通知される
+    sm.tick(router_ok=True, external_ok=True)
+    assert sm.retry_count == 0
+    assert any("1回目でネット安定" in m for m in notifications)
+
+
+def test_natural_recovery_after_relay_failure_only_does_not_say_zero_retries():
+    notifications = []
+    relay = FakeRelay(fail_n_times=1)
+    sm, _ = make_sm(relay=relay, fail_threshold=2, notifier=lambda msg: notifications.append(msg))
+
+    run_failures(sm, 2)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.perform_power_cycle() is False
+    assert sm.state == RouterState.FAILED
+    assert sm.retry_count == 0
+    assert sm.relay_fail_count == 1
+
+    sm.tick(router_ok=True, external_ok=True)
+    assert sm.state == RouterState.NORMAL
+    assert sm.relay_fail_count == 0
+    assert not any("0回目" in m for m in notifications)
+    assert any("自然回復" in m for m in notifications)
+
+
+def test_connectivity_not_called_when_upstream_reboot_disabled_and_cached_per_tick():
+    calls = []
+
+    def fake_conn():
+        calls.append(1)
+        return "limited"
+
+    sm_disabled, _ = make_sm(upstream_reboot_after_seconds=0, connectivity=fake_conn)
+    sm_disabled.tick(router_ok=True, external_ok=False)
+    assert calls == []
+
+    clock = FakeClock()
+    sm_enabled, _ = make_sm(
+        clock=clock,
+        upstream_reboot_after_seconds=600,
+        upstream_reboot_after_seconds_limited=300,
+        connectivity=fake_conn,
+    )
+    sm_enabled.tick(router_ok=True, external_ok=False)
+    clock.advance(300)
+    sm_enabled.tick(router_ok=True, external_ok=False)
+    assert sm_enabled.state == RouterState.DOWN
+    # 2回の tick で各1回ずつ（計2回）のみ呼ばれる
+    assert len(calls) == 2
+
+    # tick に connectivity を明示渡しした場合は connectivity() を呼ばない
+    calls.clear()
+    sm_enabled.state = RouterState.NORMAL
+    sm_enabled._external_down_since = None
+    sm_enabled.tick(router_ok=True, external_ok=False, connectivity="full")
+    assert calls == []
+
+
+def test_power_cycle_request_timeout_increments_relay_fail_not_retry_count():
+    clock = FakeClock()
+    sm, _ = make_sm(clock=clock, fail_threshold=2, cooldown_seconds=60)
+    run_failures(sm, 2)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.POWER_CYCLE_REQUEST
+
+    clock.advance(60)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.FAILED
+    assert sm.retry_count == 0
+    assert sm.relay_fail_count == 1
