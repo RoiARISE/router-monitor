@@ -1,6 +1,6 @@
 [Unit]
-Description=TL-WR902AC Router Monitor and Auto-Recovery
-After=network.target docker.service
+Description=Router Monitor and Auto-Recovery
+After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
@@ -13,19 +13,24 @@ Type=simple
 
 WorkingDirectory=/path/to/router-monitor
 ExecStart=/path/to/router-monitor/.venv/bin/python3 /path/to/router-monitor/main.py --config /path/to/router-monitor/config.yaml --env /path/to/router-monitor/.env
+Environment=PYTHONUNBUFFERED=1
 
 Restart=always
 RestartSec=10
+# 実行中の電源サイクルが完了してから安全に停止するための猶予時間（最悪ケース以上）
+TimeoutStopSec=360
 
 User=your_user
 Group=your_user
 
 # Needed for arping (ICMP/ARP raw sockets) without running as root.
-# Remove if config.arp.enabled is false.
-AmbientCapabilities=CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_RAW
+# Uncomment the two lines below only when config.yaml has `arp.enabled: true`.
+#AmbientCapabilities=CAP_NET_RAW
+#CapabilityBoundingSet=CAP_NET_RAW
 
 # Hardening (optional but recommended)
+UMask=0077
+PrivateTmp=true
 NoNewPrivileges=true
 ProtectSystem=strict
 

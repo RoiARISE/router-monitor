@@ -3,8 +3,14 @@
 
 set -euo pipefail
 
-VENDOR_ID="${1:-0bda}"
-PRODUCT_ID="${2:-b85b}"
+VENDOR_ID=$(printf '%s' "${1:-0bda}" | tr '[:upper:]' '[:lower:]')
+PRODUCT_ID=$(printf '%s' "${2:-b85b}" | tr '[:upper:]' '[:lower:]')
+
+if ! [[ "$VENDOR_ID" =~ ^[0-9a-f]{4}$ ]] || ! [[ "$PRODUCT_ID" =~ ^[0-9a-f]{4}$ ]]; then
+  echo "Error: VENDOR_ID と PRODUCT_ID は 4 桁の 16 進数 (例: 0bda b85b) で指定してください。" >&2
+  echo "Usage: sudo bash $0 [VENDOR_ID PRODUCT_ID]" >&2
+  exit 1
+fi
 
 if [ "$EUID" -ne 0 ]; then
   echo "Error: このスクリプトは sudo で実行してください。" >&2
@@ -15,7 +21,7 @@ fi
 echo "==> 恒久的な udev ルールを作成中 (/etc/udev/rules.d/50-bt-no-autosuspend.rules, ${VENDOR_ID}:${PRODUCT_ID})..."
 cat << EOF > /etc/udev/rules.d/50-bt-no-autosuspend.rules
 # Disable USB autosuspend for Bluetooth adapter to prevent dropouts
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="${VENDOR_ID}", ATTR{idProduct}=="${PRODUCT_ID}", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="${VENDOR_ID}", ATTR{idProduct}=="${PRODUCT_ID}", TEST=="power/control", ATTR{power/control}="on"
 EOF
 
 echo "==> udev ルールを再読み込み中..."
@@ -30,8 +36,12 @@ for d in /sys/bus/usb/devices/*; do
     p=$(cat "$d/idProduct")
     if [ "$v" = "$VENDOR_ID" ] && [ "$p" = "$PRODUCT_ID" ]; then
       FOUND=1
-      echo "on" > "$d/power/control"
-      echo "  - $d: power/control = $(cat "$d/power/control")"
+      if [ -w "$d/power/control" ]; then
+        echo "on" > "$d/power/control"
+        echo "  - $d: power/control = $(cat "$d/power/control")"
+      else
+        echo "  - $d: power/control に書き込めません（スキップ）" >&2
+      fi
     fi
   fi
 done

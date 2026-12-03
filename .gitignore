@@ -4,8 +4,13 @@ config.yaml
 
 # runtime data
 data/*.jsonl*
+data/.*.lock
+data/*.lock
+data/.router_state.json
+data/.*.tmp
 
-# systemd backup created by setup.sh
+# systemd generated & backup files created by setup.sh
+systemd/router-monitor.service
 systemd/*.bak
 
 # python
