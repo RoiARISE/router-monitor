@@ -35,7 +35,9 @@ from router_monitor.config import Config, load_config
 from router_monitor.dashboard_service import (
     DEFAULT_CACHE_SIZE,
     DEFAULT_EVENTS_LIMIT,
+    DEFAULT_INCIDENTS_LIMIT,
     DEFAULT_REBOOTS_LIMIT,
+    DEFAULT_WAN_IP_LIMIT,
     MAX_EVENTS_LIMIT,
     MAX_EVENTS_SCAN,
     MAX_FILTER_LEN,
@@ -559,6 +561,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif path == "/api/reboots":
             raw_limit = qs.get("limit", [str(DEFAULT_REBOOTS_LIMIT)])[0]
             self._send_service_response(srv.service.get_reboots(raw_limit=raw_limit))
+        elif path == "/api/quality/overview":
+            self._send_service_response(srv.service.get_quality_overview())
+        elif path == "/api/quality/timeseries":
+            probe = qs.get("probe", [""])[0]
+            range_str = qs.get("range", ["24h"])[0]
+            self._send_service_response(
+                srv.service.get_quality_timeseries(probe=probe, range_str=range_str or "24h")
+            )
+        elif path == "/api/incidents":
+            raw_limit = qs.get("limit", [str(DEFAULT_INCIDENTS_LIMIT)])[0]
+            self._send_service_response(srv.service.get_incidents(raw_limit=raw_limit))
+        elif path == "/api/wan-ip":
+            raw_limit = qs.get("limit", [str(DEFAULT_WAN_IP_LIMIT)])[0]
+            self._send_service_response(srv.service.get_wan_ip(raw_limit=raw_limit))
         else:
             self._send_json({"error": "not found"}, status=404, enable_compression=False)
 

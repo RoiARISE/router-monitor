@@ -704,3 +704,232 @@ def test_diagnose_config_checks_log_directory_writability(tmp_path):
 
 
 
+
+
+def _load_with(tmp, extra_yaml=""):
+    config_path = _write(tmp, "config.yaml", VALID_YAML + extra_yaml)
+    env_path = _write(tmp, ".env", VALID_ENV)
+    return load_config(config_path, env_path)
+
+
+def test_storage_and_quality_defaults_when_omitted(tmp_path):
+    cfg = _load_with(tmp_path)
+    assert cfg.storage.enabled is True
+    assert cfg.storage.sqlite_path == str(tmp_path / "data" / "monitor.db")
+    assert cfg.storage.raw_retention_days == 30
+    assert cfg.storage.keep_jsonl_mirror is True
+    assert cfg.quality_monitor.icmp.count == 1
+    assert cfg.quality_monitor.icmp.interval_ms == 200
+    assert cfg.quality_monitor.icmp.external_v6 == []
+
+
+def test_direct_config_defaults_do_not_set_sqlite_path():
+    from router_monitor.config import QualityMonitorConfig, StorageConfig
+
+    assert StorageConfig().sqlite_path is None
+    assert QualityMonitorConfig().icmp.count == 1
+
+
+def test_storage_and_quality_custom_values(tmp_path):
+    cfg = _load_with(tmp_path, """
+storage:
+  sqlite_path: "db/x.db"
+  raw_retention_days: 7
+  keep_jsonl_mirror: false
+quality_monitor:
+  icmp:
+    count: 5
+    interval_ms: 500
+    external_v6: ["2606:4700:4700::1111", "ipv6.google.com"]
+""")
+    assert cfg.storage.sqlite_path == str(tmp_path / "db" / "x.db")
+    assert cfg.storage.raw_retention_days == 7
+    assert cfg.storage.keep_jsonl_mirror is False
+    assert cfg.quality_monitor.icmp.count == 5
+    assert cfg.quality_monitor.icmp.external_v6[0] == "2606:4700:4700::1111"
+
+
+def test_storage_disabled_leaves_sqlite_path_none(tmp_path):
+    cfg = _load_with(tmp_path, "\nstorage:\n  enabled: false\n")
+    assert cfg.storage.enabled is False and cfg.storage.sqlite_path is None
+
+
+@pytest.mark.parametrize("snippet,match", [
+    ("storage:\n  raw_retention_days: 0\n", "raw_retention_days"),
+    ("storage:\n  raw_retention_days: true\n", "raw_retention_days"),
+    ("storage:\n  raw_retention_days: 1.5\n", "raw_retention_days"),
+    ("storage:\n  keep_jsonl_mirror: 1\n", "keep_jsonl_mirror"),
+    ("storage:\n  enabled: \"yes\"\n", "storage.enabled"),
+    ("storage:\n  sqlite_path: \"\"\n", "sqlite_path"),
+    ("storage:\n  sqlite_path: 5\n", "sqlite_path"),
+    ("storage:\n  sqlite_path: \"a\\x01b.db\"\n", "制御文字"),
+    ("storage:\n  sqlite_path: \"data/events.jsonl\"\n", "logging.events_path"),
+    ("storage:\n  sqlite_path: \"data/reboots.jsonl\"\n", "logging.reboots_path"),
+    ("storage:\n  sqlite_path: \"data/state_events.jsonl\"\n", "state_events_path"),
+    ("storage: [1]\n", "storage"),
+    ("quality_monitor:\n  icmp:\n    count: 0\n", "icmp.count"),
+    ("quality_monitor:\n  icmp:\n    count: 21\n", "icmp.count"),
+    ("quality_monitor:\n  icmp:\n    count: true\n", "icmp.count"),
+    ("quality_monitor:\n  icmp:\n    interval_ms: 199\n", "interval_ms"),
+    ("quality_monitor:\n  icmp:\n    interval_ms: 5001\n", "interval_ms"),
+    ("quality_monitor:\n  icmp:\n    external_v6: [\"-bad\"]\n", "external_v6"),
+    ("quality_monitor:\n  icmp:\n    external_v6: [\"a\\nb\"]\n", "external_v6"),
+    ("quality_monitor:\n  icmp:\n    external_v6: \"::1\"\n", "external_v6"),
+])
+def test_storage_and_quality_validation(tmp_path, snippet, match):
+    with pytest.raises(ValueError, match=match):
+        _load_with(tmp_path, "\n" + snippet)
+
+
+def test_validate_rejects_bad_direct_config_values():
+    from router_monitor.config import Config, StorageConfig, _validate
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base = _load_with(tmp)
+    base.storage = StorageConfig(raw_retention_days=0)
+    with pytest.raises(ValueError, match="raw_retention_days"):
+        _validate(base)
+    assert isinstance(base, Config)
+
+
+def test_phase2_quality_defaults_when_omitted(tmp_path):
+    cfg = _load_with(tmp_path)
+    qm = cfg.quality_monitor
+    assert qm.dns.enabled is False
+    assert qm.dns.interval_seconds == 60
+    assert qm.dns.query_domain == "example.com"
+    assert qm.dns.check_router_dns is True
+    assert qm.dns.external_servers == ["1.1.1.1", "8.8.8.8"]
+    assert qm.dns.timeout_seconds == 2
+    assert qm.http.enabled is False
+    assert qm.http.interval_seconds == 60
+    assert qm.http.targets == []
+    assert qm.http.timeout_seconds == 5
+    assert qm.wan_ip.enabled is False
+    assert qm.wan_ip.interval_seconds == 600
+    assert qm.wan_ip.v4_url == "https://api.ipify.org"
+    assert qm.wan_ip.v6_url == ""
+    assert qm.wan_ip.timeout_seconds == 5
+    assert qm.thresholds.consecutive_alert == 3
+    assert qm.thresholds.consecutive_recover == 3
+    assert qm.thresholds.router_rtt_warn_ms == 30.0
+    assert qm.thresholds.external_rtt_warn_ms == 100.0
+    assert qm.thresholds.jitter_warn_ms == 30.0
+    assert qm.thresholds.packet_loss_warn_pct == 20.0
+    assert qm.thresholds.dns_warn_ms == 200.0
+    assert qm.thresholds.http_warn_ms == 2000.0
+
+
+def test_phase2_quality_custom_values(tmp_path):
+    cfg = _load_with(
+        tmp_path,
+        """
+quality_monitor:
+  dns:
+    enabled: true
+    interval_seconds: 120
+    query_domain: "cloudflare.com"
+    check_router_dns: false
+    external_servers: ["9.9.9.9"]
+    timeout_seconds: 3
+  http:
+    enabled: true
+    interval_seconds: 45
+    timeout_seconds: 4
+    targets:
+      - name: "Cloudflare"
+        url: "https://1.1.1.1/cdn-cgi/trace"
+      - name: "Google 204"
+        url: "https://clients3.google.com/generate_204"
+        expected_status: [204]
+  wan_ip:
+    enabled: true
+    interval_seconds: 300
+    v4_url: "https://api.ipify.org"
+    v6_url: "https://api6.ipify.org"
+    timeout_seconds: 6
+  thresholds:
+    consecutive_alert: 5
+    consecutive_recover: 2
+    router_rtt_warn_ms: 25
+    external_rtt_warn_ms: 80.5
+    jitter_warn_ms: 15
+    packet_loss_warn_pct: 100
+    dns_warn_ms: 150
+    http_warn_ms: 1500
+""",
+    )
+    qm = cfg.quality_monitor
+    assert qm.dns.enabled is True
+    assert qm.dns.external_servers == ["9.9.9.9"]
+    assert qm.http.enabled is True
+    assert len(qm.http.targets) == 2
+    assert qm.http.targets[0].expected_status == [200, 204]
+    assert qm.http.targets[1].expected_status == [204]
+    assert qm.wan_ip.enabled is True
+    assert qm.wan_ip.v6_url == "https://api6.ipify.org"
+    assert qm.thresholds.consecutive_alert == 5
+    assert qm.thresholds.packet_loss_warn_pct == 100
+
+
+@pytest.mark.parametrize(
+    "snippet,match",
+    [
+        ("quality_monitor:\n  dns:\n    enabled: \"yes\"\n", "dns.enabled"),
+        ("quality_monitor:\n  dns:\n    interval_seconds: 4\n", "dns.interval_seconds"),
+        ("quality_monitor:\n  dns:\n    interval_seconds: true\n", "dns.interval_seconds"),
+        ("quality_monitor:\n  dns:\n    timeout_seconds: 0\n", "dns.timeout_seconds"),
+        ("quality_monitor:\n  dns:\n    query_domain: \"-bad.com\"\n", "query_domain"),
+        ("quality_monitor:\n  dns:\n    query_domain: \"\"\n", "query_domain"),
+        ("quality_monitor:\n  dns:\n    external_servers: [\"-x\"]\n", "external_servers"),
+        ("quality_monitor:\n  dns:\n    external_servers: \"1.1.1.1\"\n", "external_servers"),
+        (
+            "quality_monitor:\n  dns:\n    enabled: true\n    check_router_dns: false\n    external_servers: []\n",
+            "check_router_dns",
+        ),
+        ("quality_monitor:\n  http:\n    enabled: 1\n", "http.enabled"),
+        ("quality_monitor:\n  http:\n    interval_seconds: 4\n", "http.interval_seconds"),
+        ("quality_monitor:\n  http:\n    timeout_seconds: 0\n", "http.timeout_seconds"),
+        ("quality_monitor:\n  http:\n    enabled: true\n    targets: []\n", "targets"),
+        ("quality_monitor:\n  http:\n    targets: \"bad\"\n", "targets"),
+        (
+            "quality_monitor:\n  http:\n    targets:\n      - name: \"\"\n        url: \"https://example.com\"\n",
+            "targets\\[0\\]\\.name",
+        ),
+        (
+            "quality_monitor:\n  http:\n    targets:\n      - name: \"ok\"\n        url: \"ftp://example.com\"\n",
+            "targets\\[0\\]\\.url",
+        ),
+        (
+            "quality_monitor:\n  http:\n    targets:\n      - name: \"ok\"\n        url: \"https://example.com\"\n        expected_status: []\n",
+            "expected_status",
+        ),
+        (
+            "quality_monitor:\n  http:\n    targets:\n      - name: \"ok\"\n        url: \"https://example.com\"\n        expected_status: [99]\n",
+            "expected_status",
+        ),
+        (
+            "quality_monitor:\n  http:\n    targets:\n      - name: \"ok\"\n        url: \"https://example.com\"\n        expected_status: [true]\n",
+            "expected_status",
+        ),
+        ("quality_monitor:\n  wan_ip:\n    interval_seconds: 4\n", "wan_ip.interval_seconds"),
+        ("quality_monitor:\n  wan_ip:\n    timeout_seconds: 0\n", "wan_ip.timeout_seconds"),
+        ("quality_monitor:\n  wan_ip:\n    v4_url: \"ftp://x\"\n", "v4_url"),
+        ("quality_monitor:\n  wan_ip:\n    v6_url: \"http://a\\nb\"\n", "v6_url"),
+        (
+            "quality_monitor:\n  wan_ip:\n    enabled: true\n    v4_url: \"\"\n    v6_url: \"\"\n",
+            "v4_url または v6_url",
+        ),
+        ("quality_monitor:\n  thresholds:\n    consecutive_alert: 0\n", "consecutive_alert"),
+        ("quality_monitor:\n  thresholds:\n    consecutive_recover: true\n", "consecutive_recover"),
+        ("quality_monitor:\n  thresholds:\n    router_rtt_warn_ms: 0\n", "router_rtt_warn_ms"),
+        ("quality_monitor:\n  thresholds:\n    external_rtt_warn_ms: -1\n", "external_rtt_warn_ms"),
+        ("quality_monitor:\n  thresholds:\n    packet_loss_warn_pct: 0\n", "packet_loss_warn_pct"),
+        ("quality_monitor:\n  thresholds:\n    packet_loss_warn_pct: 100.1\n", "packet_loss_warn_pct"),
+        ("quality_monitor:\n  thresholds:\n    dns_warn_ms: false\n", "dns_warn_ms"),
+        ("quality_monitor:\n  thresholds:\n    http_warn_ms: -5\n", "http_warn_ms"),
+    ],
+)
+def test_phase2_quality_validation(tmp_path, snippet, match):
+    with pytest.raises(ValueError, match=match):
+        _load_with(tmp_path, "\n" + snippet)

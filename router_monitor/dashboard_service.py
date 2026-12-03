@@ -9,14 +9,16 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 from pathlib import Path
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from router_monitor.config import Config
+from router_monitor.storage.sqlite_store import SqliteStore, iso_from_ts
 from router_monitor.events import (
     DEFAULT_REBOOT_REASON_META,
     EVENT_BADGES,
@@ -51,6 +53,29 @@ MAX_REBOOTS_LIMIT = 1000
 MAX_FILTER_LEN = 200
 DEFAULT_CACHE_SIZE = 128
 VALID_EVENT_MODES = frozenset({"important", "notable", "all"})
+QUALITY_PROBE_TYPES = (
+    "icmp_router",
+    "icmp_v4",
+    "icmp_v6",
+    "dns_router",
+    "dns_ext",
+    "http",
+)
+VALID_QUALITY_PROBES = frozenset(QUALITY_PROBE_TYPES)
+QUALITY_RANGE_SECONDS: Dict[str, int] = {
+    "1h": 3600,
+    "6h": 6 * 3600,
+    "24h": 24 * 3600,
+    "7d": 7 * 86400,
+    "30d": 30 * 86400,
+}
+MAX_TIMESERIES_POINTS = 300
+DEFAULT_INCIDENTS_LIMIT = 50
+MAX_INCIDENTS_LIMIT = 500
+DEFAULT_WAN_IP_LIMIT = 20
+MAX_WAN_IP_LIMIT = 200
+
+_log = logging.getLogger(__name__)
 
 
 class ServiceValidationError(ValueError):
@@ -492,3 +517,325 @@ class DashboardService:
             self.cache.set(cache_key, (reboots, payload_bytes, etag))
 
         return ServiceResponse(data=reboots, payload_bytes=payload_bytes, etag=etag)
+
+    # ---- SQLite 読み取り専用 品質・インシデント・WAN IP API ----
+    def _sqlite_path_and_fp(self) -> Tuple[Optional[Path], Optional[Tuple[Any, ...]]]:
+        st = self.config.storage
+        if not st.enabled or not st.sqlite_path:
+            return None, None
+        db_p = Path(st.sqlite_path)
+        if not db_p.is_file():
+            return None, None
+        return db_p, file_fingerprint(db_p, include_rotated=False)
+
+    def _open_ro_store(self, db_p: Optional[Path]) -> Optional[SqliteStore]:
+        if db_p is None:
+            return None
+        try:
+            return SqliteStore(db_p, read_only=True)
+        except Exception as exc:
+            _log.warning("read-only SqliteStore open failed (%s): %s", db_p, exc)
+            return None
+
+    def _probe_warn_ms(self, probe_type: str) -> float:
+        thr = self.config.quality_monitor.thresholds
+        if probe_type == "icmp_router":
+            return float(thr.router_rtt_warn_ms)
+        if probe_type in ("icmp_v4", "icmp_v6"):
+            return float(thr.external_rtt_warn_ms)
+        if probe_type in ("dns_router", "dns_ext"):
+            return float(thr.dns_warn_ms)
+        return float(thr.http_warn_ms)
+
+    def _build_empty_bars_24h(self, slot_end: int) -> Dict[str, Any]:
+        slot_sec = 1800
+        start_ts = slot_end - 48 * slot_sec
+        series: Dict[str, List[Dict[str, Any]]] = {}
+        for ptype in QUALITY_PROBE_TYPES:
+            series[ptype] = [
+                {
+                    "slot_start_iso": iso_from_ts(start_ts + i * slot_sec),
+                    "status": "none",
+                    "samples": 0,
+                    "avg_latency_ms": None,
+                    "avg_loss_pct": None,
+                }
+                for i in range(48)
+            ]
+        return {"slot_minutes": 30, "slots_count": 48, "series": series}
+
+    @staticmethod
+    def _downsample_points(points: List[Dict[str, Any]], max_points: int = MAX_TIMESERIES_POINTS) -> List[Dict[str, Any]]:
+        if len(points) <= max_points:
+            return points
+        t0 = float(points[0]["ts"])
+        t1 = float(points[-1]["ts"])
+        span = max(1.0, t1 - t0)
+        bucket_sec = span / float(max_points)
+        buckets: Dict[int, List[Dict[str, Any]]] = {}
+        for pt in points:
+            idx = min(max_points - 1, max(0, int((float(pt["ts"]) - t0) / bucket_sec)))
+            buckets.setdefault(idx, []).append(pt)
+        out: List[Dict[str, Any]] = []
+        for idx in sorted(buckets):
+            grp = buckets[idx]
+            lats = [p["latency_ms"] for p in grp if p.get("latency_ms") is not None]
+            losses = [p["loss_pct"] for p in grp if p.get("loss_pct") is not None]
+            jits = [p["jitter_ms"] for p in grp if p.get("jitter_ms") is not None]
+            avg_ts = sum(float(p["ts"]) for p in grp) / len(grp)
+            out.append(
+                {
+                    "ts": avg_ts,
+                    "ts_iso": iso_from_ts(avg_ts),
+                    "latency_ms": round(sum(lats) / len(lats), 3) if lats else None,
+                    "loss_pct": round(sum(losses) / len(losses), 2) if losses else None,
+                    "jitter_ms": round(sum(jits) / len(jits), 3) if jits else None,
+                    "ok": all(bool(p.get("ok")) for p in grp),
+                }
+            )
+        return out
+
+    def get_quality_overview(self, *, now: Optional[datetime] = None) -> ServiceResponse:
+        ref_now = now or datetime.now().astimezone()
+        now_ts = ref_now.timestamp()
+        slot_sec = 1800
+        slot_end = (int(now_ts // slot_sec) + 1) * slot_sec
+        start_ts = slot_end - 48 * slot_sec
+
+        db_p, db_fp = self._sqlite_path_and_fp()
+        cache_key = ("quality_overview", db_fp, slot_end, self.config.storage.enabled)
+        hit, cached = self.cache.get(cache_key)
+        if hit:
+            cached_data, payload_bytes, etag = cached
+            return ServiceResponse(data=cached_data, payload_bytes=payload_bytes, etag=etag)
+
+        latest: Dict[str, Optional[Dict[str, Any]]] = {p: None for p in QUALITY_PROBE_TYPES}
+        wan_ip: Dict[str, Optional[Dict[str, Any]]] = {"v4": None, "v6": None}
+        open_incidents: List[Dict[str, Any]] = []
+        bars = self._build_empty_bars_24h(slot_end)
+        available = False
+
+        store = self._open_ro_store(db_p)
+        if store is not None:
+            try:
+                available = True
+                for row in store.get_latest_samples():
+                    ptype = row.get("probe_type")
+                    if ptype in latest:
+                        cur = latest[ptype]
+                        if cur is None or (row["ts"], row["id"]) > (cur["ts"], cur["id"]):
+                            latest[ptype] = row
+
+                wips = store.get_latest_wan_ips()
+                wan_ip = {"v4": wips.get(4), "v6": wips.get(6)}
+                open_incidents = store.get_open_incidents()
+
+                grouped: Dict[Tuple[str, int], List[Tuple[int, Optional[float], Optional[float]]]] = {}
+                for ts_v, ptype, ok_v, lat_v, loss_v in store.connection.execute(
+                    "SELECT ts, probe_type, ok, latency_ms, loss_pct FROM probe_samples "
+                    "WHERE ts >= ? AND ts < ?",
+                    (start_ts, slot_end),
+                ):
+                    if ptype not in latest:
+                        continue
+                    idx = int((ts_v - start_ts) // slot_sec)
+                    if 0 <= idx < 48:
+                        grouped.setdefault((ptype, idx), []).append((ok_v, lat_v, loss_v))
+
+                loss_warn = float(self.config.quality_monitor.thresholds.packet_loss_warn_pct)
+                for ptype in QUALITY_PROBE_TYPES:
+                    warn_ms = self._probe_warn_ms(ptype)
+                    for idx in range(48):
+                        rows = grouped.get((ptype, idx))
+                        if not rows:
+                            continue
+                        n = len(rows)
+                        ok_cnt = sum(1 for r in rows if r[0])
+                        lats = [r[1] for r in rows if r[1] is not None]
+                        losses = [r[2] for r in rows if r[2] is not None]
+                        avg_lat = round(sum(lats) / len(lats), 2) if lats else None
+                        avg_loss = round(sum(losses) / len(losses), 2) if losses else None
+                        if ok_cnt == 0 or (ok_cnt / n) < 0.5:
+                            status = "down"
+                        elif (
+                            ok_cnt < n
+                            or (avg_loss is not None and avg_loss >= loss_warn)
+                            or (avg_lat is not None and avg_lat >= warn_ms)
+                        ):
+                            status = "warn"
+                        else:
+                            status = "ok"
+                        slot = bars["series"][ptype][idx]
+                        slot["status"] = status
+                        slot["samples"] = n
+                        slot["avg_latency_ms"] = avg_lat
+                        slot["avg_loss_pct"] = avg_loss
+            finally:
+                store.close()
+
+        data: Dict[str, Any] = {
+            "enabled": bool(self.config.storage.enabled),
+            "available": available,
+            "latest": latest,
+            "wan_ip": wan_ip,
+            "open_incidents": open_incidents,
+            "status_bars_24h": bars,
+        }
+        payload_bytes = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        etag = compute_etag(payload_bytes)
+        self.cache.set(cache_key, (data, payload_bytes, etag))
+        return ServiceResponse(data=data, payload_bytes=payload_bytes, etag=etag)
+
+    def get_quality_timeseries(
+        self,
+        probe: str,
+        range_str: str = "24h",
+        *,
+        now: Optional[datetime] = None,
+    ) -> ServiceResponse:
+        if probe not in VALID_QUALITY_PROBES:
+            raise ServiceValidationError(f"invalid probe: {probe}")
+        if range_str not in QUALITY_RANGE_SECONDS:
+            raise ServiceValidationError(f"invalid range: {range_str}")
+
+        ref_now = now or datetime.now().astimezone()
+        now_ts = ref_now.timestamp()
+        window_sec = QUALITY_RANGE_SECONDS[range_str]
+        since_ts = now_ts - window_sec
+        time_bucket = int(now_ts // 60) if now is None else now_ts
+
+        db_p, db_fp = self._sqlite_path_and_fp()
+        cache_key = ("quality_ts", probe, range_str, db_fp, time_bucket)
+        hit, cached = self.cache.get(cache_key)
+        if hit:
+            cached_data, payload_bytes, etag = cached
+            return ServiceResponse(data=cached_data, payload_bytes=payload_bytes, etag=etag)
+
+        points: List[Dict[str, Any]] = []
+        reboots: List[Dict[str, Any]] = []
+
+        store = self._open_ro_store(db_p)
+        if store is not None:
+            try:
+                if range_str == "30d":
+                    since_day = datetime.fromtimestamp(since_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+                    daily_rows = store.connection.execute(
+                        "SELECT day, samples, ok_count, avg_latency_ms, avg_loss_pct, avg_jitter_ms "
+                        "FROM daily_rollups WHERE probe_type=? AND day>=? ORDER BY day",
+                        (probe, since_day),
+                    ).fetchall()
+                    for r in daily_rows:
+                        day_ts = datetime.strptime(r["day"], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+                        points.append(
+                            {
+                                "ts": day_ts,
+                                "ts_iso": iso_from_ts(day_ts),
+                                "latency_ms": r["avg_latency_ms"],
+                                "loss_pct": r["avg_loss_pct"],
+                                "jitter_ms": r["avg_jitter_ms"],
+                                "ok": bool(r["ok_count"] > 0),
+                            }
+                        )
+                if range_str in ("7d", "30d") and not points:
+                    rollup_rows = store.get_timeseries(probe, since_ts, until_ts=now_ts, use_rollups=True)
+                    for r in rollup_rows:
+                        bts = float(r["bucket_ts"])
+                        points.append(
+                            {
+                                "ts": bts,
+                                "ts_iso": iso_from_ts(bts),
+                                "latency_ms": r["avg_latency_ms"],
+                                "loss_pct": r["avg_loss_pct"],
+                                "jitter_ms": r["avg_jitter_ms"],
+                                "ok": bool(r["ok_count"] > 0),
+                            }
+                        )
+                if not points:
+                    raw_rows = store.get_timeseries(probe, since_ts, until_ts=now_ts, use_rollups=False)
+                    points = [
+                        {
+                            "ts": r["ts"],
+                            "ts_iso": r["ts_iso"],
+                            "latency_ms": r["latency_ms"],
+                            "loss_pct": r["loss_pct"],
+                            "jitter_ms": r["jitter_ms"],
+                            "ok": bool(r["ok"]),
+                        }
+                        for r in raw_rows
+                    ]
+                points = self._downsample_points(points, MAX_TIMESERIES_POINTS)
+
+                rb_rows = store.connection.execute(
+                    "SELECT ts, ts_iso, reason FROM reboots WHERE ts >= ? AND ts <= ? ORDER BY ts",
+                    (since_ts, now_ts),
+                ).fetchall()
+                reboots = [
+                    {"ts": r["ts"], "ts_iso": r["ts_iso"], "reason": r["reason"]}
+                    for r in rb_rows
+                ]
+            finally:
+                store.close()
+
+        data = {"probe": probe, "range": range_str, "points": points, "reboots": reboots}
+        payload_bytes = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        etag = compute_etag(payload_bytes)
+        self.cache.set(cache_key, (data, payload_bytes, etag))
+        return ServiceResponse(data=data, payload_bytes=payload_bytes, etag=etag)
+
+    def get_incidents(
+        self,
+        raw_limit: Optional[Union[int, str]] = None,
+    ) -> ServiceResponse:
+        effective = DEFAULT_INCIDENTS_LIMIT if raw_limit is None else raw_limit
+        limit = _parse_positive_limit(effective, MAX_INCIDENTS_LIMIT)
+
+        db_p, db_fp = self._sqlite_path_and_fp()
+        cache_key = ("incidents", limit, db_fp)
+        hit, cached = self.cache.get(cache_key)
+        if hit:
+            cached_incidents, payload_bytes, etag = cached
+            return ServiceResponse(data=cached_incidents, payload_bytes=payload_bytes, etag=etag)
+
+        incidents: List[Dict[str, Any]] = []
+        store = self._open_ro_store(db_p)
+        if store is not None:
+            try:
+                incidents = store.get_incidents(limit=limit)
+            finally:
+                store.close()
+
+        payload_bytes = json.dumps(incidents, ensure_ascii=False, default=str).encode("utf-8")
+        etag = compute_etag(payload_bytes)
+        self.cache.set(cache_key, (incidents, payload_bytes, etag))
+        return ServiceResponse(data=incidents, payload_bytes=payload_bytes, etag=etag)
+
+    def get_wan_ip(
+        self,
+        raw_limit: Optional[Union[int, str]] = None,
+    ) -> ServiceResponse:
+        effective = DEFAULT_WAN_IP_LIMIT if raw_limit is None else raw_limit
+        limit = _parse_positive_limit(effective, MAX_WAN_IP_LIMIT)
+
+        db_p, db_fp = self._sqlite_path_and_fp()
+        cache_key = ("wan_ip", limit, db_fp)
+        hit, cached = self.cache.get(cache_key)
+        if hit:
+            cached_data, payload_bytes, etag = cached
+            return ServiceResponse(data=cached_data, payload_bytes=payload_bytes, etag=etag)
+
+        latest: Dict[str, Optional[Dict[str, Any]]] = {"v4": None, "v6": None}
+        history: List[Dict[str, Any]] = []
+        store = self._open_ro_store(db_p)
+        if store is not None:
+            try:
+                wips = store.get_latest_wan_ips()
+                latest = {"v4": wips.get(4), "v6": wips.get(6)}
+                history = store.get_wan_ip_history(limit=limit)
+            finally:
+                store.close()
+
+        data = {"latest": latest, "history": history}
+        payload_bytes = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        etag = compute_etag(payload_bytes)
+        self.cache.set(cache_key, (data, payload_bytes, etag))
+        return ServiceResponse(data=data, payload_bytes=payload_bytes, etag=etag)

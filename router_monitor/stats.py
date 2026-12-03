@@ -4,8 +4,10 @@ reboots.jsonl イベントログから、再起動の統計情報（本日 / 今
 再計算されます。
 """
 
-from datetime import date as ddate, datetime
 import json
+import math
+from datetime import date as ddate
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
@@ -15,6 +17,7 @@ from router_monitor.logging_utils import (
     load_jsonl_reverse,
     read_jsonl_reverse_iter,
 )
+from router_monitor.storage import SqliteStore
 
 _PAST_DATE_BREAK_THRESHOLD = 5
 _BOUNDARY_PEEK_BYTES = 16384
@@ -399,10 +402,155 @@ def get_latest_ping_status(
     }
 
 
+def _nearest_rank_p95(sorted_vals: List[float]) -> Optional[float]:
+    if not sorted_vals:
+        return None
+    idx = min(len(sorted_vals) - 1, max(0, math.ceil(0.95 * len(sorted_vals)) - 1))
+    return round(sorted_vals[idx], 2)
+
+
+def _agg_icmp_rows(rows: List[Tuple[Any, ...]]) -> Dict[str, Any]:
+    samples = len(rows)
+    ok_count = sum(1 for ok, _, _, _ in rows if ok)
+    rtts = sorted(float(lat) for ok, lat, _, _ in rows if ok and lat is not None)
+    losses = [float(loss) for _, _, loss, _ in rows if loss is not None]
+    jitters = [float(jit) for ok, _, _, jit in rows if ok and jit is not None]
+    return {
+        "samples": samples,
+        "ok_count": ok_count,
+        "avg_rtt_ms": round(sum(rtts) / len(rtts), 2) if rtts else None,
+        "p95_rtt_ms": _nearest_rank_p95(rtts),
+        "avg_loss_pct": round(sum(losses) / len(losses), 2) if losses else None,
+        "avg_jitter_ms": round(sum(jitters) / len(jitters), 2) if jitters else None,
+    }
+
+
+def _agg_service_rows(rows: List[Tuple[Any, ...]]) -> Dict[str, Any]:
+    samples = len(rows)
+    fail_count = sum(1 for ok, _, _, _ in rows if not ok)
+    lats = [float(lat) for ok, lat, _, _ in rows if ok and lat is not None]
+    return {
+        "samples": samples,
+        "fail_count": fail_count,
+        "avg_ms": round(sum(lats) / len(lats), 2) if lats else None,
+    }
+
+
+def get_daily_quality_stats(
+    db_path: Union[str, Path],
+    target_date: Optional[Union[datetime, ddate, str]] = None,
+) -> Dict[str, Any]:
+    """SQLite DB から指定日（ローカル日付）の回線品質統計を読み取り専用で集計する。"""
+    p = Path(db_path)
+    if not p.exists():
+        return {}
+
+    if target_date is None:
+        ref_dt = datetime.now().astimezone()
+        target_tz = _resolve_target_tz(ref_dt)
+        d = ref_dt.date()
+    elif isinstance(target_date, datetime):
+        target_tz = _resolve_target_tz(target_date)
+        d = target_date.date()
+    elif isinstance(target_date, ddate):
+        target_tz = datetime.now().astimezone().tzinfo
+        d = target_date
+    else:
+        target_tz = datetime.now().astimezone().tzinfo
+        d = ddate.fromisoformat(str(target_date)[:10])
+
+    start_dt = datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=target_tz)
+    start_ts = start_dt.timestamp()
+    end_ts = (start_dt + timedelta(days=1)).timestamp()
+
+    try:
+        with SqliteStore(p, read_only=True) as store:
+            conn = store.connection
+            sample_rows = conn.execute(
+                "SELECT probe_type, ok, latency_ms, loss_pct, jitter_ms "
+                "FROM probe_samples "
+                "WHERE ts >= ? AND ts < ? AND probe_type IN ('icmp_v4', 'icmp_v6', 'dns_router', 'dns_ext', 'http')",
+                (start_ts, end_ts),
+            ).fetchall()
+
+            grouped: Dict[str, List[Tuple[Any, ...]]] = {
+                "icmp_v4": [],
+                "icmp_v6": [],
+                "dns_router": [],
+                "dns_ext": [],
+                "http": [],
+            }
+            for ptype, ok, lat, loss, jit in sample_rows:
+                grouped[ptype].append((ok, lat, loss, jit))
+
+            inc_row = conn.execute(
+                "SELECT COUNT(*) FROM incidents WHERE started_at >= ? AND started_at < ?",
+                (start_ts, end_ts),
+            ).fetchone()
+            quality_incidents = int(inc_row[0]) if inc_row else 0
+
+            wan_rows = conn.execute(
+                "SELECT detected_at, detected_at_iso, ip_version, ip_address, previous_ip, source "
+                "FROM wan_ip_history "
+                "WHERE detected_at >= ? AND detected_at < ? AND previous_ip IS NOT NULL "
+                "ORDER BY detected_at ASC",
+                (start_ts, end_ts),
+            ).fetchall()
+            wan_ip_changes = [
+                {
+                    "detected_at": r[0],
+                    "detected_at_iso": r[1],
+                    "ip_version": r[2],
+                    "ip_address": r[3],
+                    "previous_ip": r[4],
+                    "source": r[5],
+                }
+                for r in wan_rows
+            ]
+    except Exception:
+        return {}
+
+    icmp_v4 = _agg_icmp_rows(grouped["icmp_v4"])
+    icmp_v6 = _agg_icmp_rows(grouped["icmp_v6"])
+    dns_router = _agg_service_rows(grouped["dns_router"])
+    dns_ext = _agg_service_rows(grouped["dns_ext"])
+    http_stats = _agg_service_rows(grouped["http"])
+
+    has_data = (
+        any(sec["samples"] > 0 for sec in (icmp_v4, icmp_v6, dns_router, dns_ext, http_stats))
+        or quality_incidents > 0
+        or bool(wan_ip_changes)
+    )
+    return {
+        "icmp_v4": icmp_v4,
+        "icmp_v6": icmp_v6,
+        "dns_router": dns_router,
+        "dns_ext": dns_ext,
+        "http": http_stats,
+        "quality_incidents": quality_incidents,
+        "wan_ip_changes": wan_ip_changes,
+        "has_data": has_data,
+    }
+
+
+def _format_icmp_quality_line(label: str, sec: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    if sec.get("avg_rtt_ms") is not None:
+        parts.append(f"平均RTT {sec['avg_rtt_ms']:.1f}ms")
+    if sec.get("p95_rtt_ms") is not None:
+        parts.append(f"P95 {sec['p95_rtt_ms']:.1f}ms")
+    if sec.get("avg_loss_pct") is not None:
+        parts.append(f"ロス {sec['avg_loss_pct']:.1f}%")
+    if not parts:
+        parts.append(f"{sec.get('ok_count', 0)}/{sec.get('samples', 0)}成功")
+    return f"{label}: " + " / ".join(parts)
+
+
 def format_daily_stability_message(
     ping_stats: Dict[str, int],
     date: datetime,
     reboot_count: int = 0,
+    quality_stats: Optional[Dict[str, Any]] = None,
 ) -> str:
     """日次安定レポートを通知向けテキストにフォーマットする。"""
     date_str = date.strftime("%Y/%m/%d")
@@ -418,10 +566,52 @@ def format_daily_stability_message(
 
     stability = "✅ 安定" if rf == 0 and ef == 0 and reboot_count == 0 else "⚠️ 不安定あり"
     reboot_str = f"ルーター再起動: {reboot_count}回 / " if reboot_count > 0 else ""
-    return (
-        f"📊 {date_str} 通信安定レポート {stability}\n"
+    lines = [
+        f"📊 {date_str} 通信安定レポート {stability}",
         f"監視: {total}回 / "
         f"{reboot_str}"
         f"ルーター応答失敗: {rf}回 ({r_pct:.1f}%) / "
-        f"外部疎通失敗: {ef}回 ({e_pct:.1f}%)"
-    )
+        f"外部疎通失敗: {ef}回 ({e_pct:.1f}%)",
+    ]
+
+    if not quality_stats or not quality_stats.get("has_data"):
+        return "\n".join(lines)
+
+    v4 = quality_stats.get("icmp_v4") or {}
+    if v4.get("samples", 0) > 0:
+        lines.append(_format_icmp_quality_line("IPv4品質", v4))
+
+    v6 = quality_stats.get("icmp_v6") or {}
+    if v6.get("samples", 0) > 0:
+        lines.append(_format_icmp_quality_line("IPv6品質", v6))
+
+    dns_r = quality_stats.get("dns_router") or {}
+    dns_e = quality_stats.get("dns_ext") or {}
+    dns_parts: List[str] = []
+    if dns_r.get("samples", 0) > 0:
+        avg_r = f"{dns_r['avg_ms']:.1f}ms" if dns_r.get("avg_ms") is not None else "-"
+        dns_parts.append(f"ルーター {avg_r} (失敗{dns_r.get('fail_count', 0)}回)")
+    if dns_e.get("samples", 0) > 0:
+        avg_e = f"{dns_e['avg_ms']:.1f}ms" if dns_e.get("avg_ms") is not None else "-"
+        dns_parts.append(f"外部 {avg_e} (失敗{dns_e.get('fail_count', 0)}回)")
+    if dns_parts:
+        lines.append("DNS: " + " / ".join(dns_parts))
+
+    http_s = quality_stats.get("http") or {}
+    if http_s.get("samples", 0) > 0:
+        avg_h = f"{http_s['avg_ms']:.1f}ms" if http_s.get("avg_ms") is not None else "-"
+        lines.append(f"HTTP: 平均 {avg_h} (失敗{http_s.get('fail_count', 0)}回)")
+
+    q_inc = quality_stats.get("quality_incidents", 0)
+    if q_inc > 0:
+        lines.append(f"品質インシデント: {q_inc}件")
+
+    wan_changes = quality_stats.get("wan_ip_changes") or []
+    if wan_changes:
+        change_strs = [
+            f"IPv{c['ip_version']} {c['previous_ip']}→{c['ip_address']}"
+            for c in wan_changes
+        ]
+        lines.append("WAN IP変更: " + ", ".join(change_strs))
+
+    return "\n".join(lines)

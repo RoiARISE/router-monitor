@@ -965,3 +965,191 @@ def test_keep_alive_idle_timeout_logged_at_debug_not_warning(tmp_path, monkeypat
         assert any("Request timed out" in m for m in warning_msgs_slow_hdr)
     finally:
         _stop_server(server, thread)
+
+
+def _populate_quality_db(db_path: Path, now_dt: datetime) -> None:
+    from router_monitor.storage import SqliteStore
+
+    now_ts = now_dt.timestamp()
+    with SqliteStore(db_path) as store:
+        store.record_cycle_batch(
+            samples=[
+                {
+                    "ts": now_ts - 120,
+                    "probe_type": "icmp_router",
+                    "target": "192.168.0.1",
+                    "ok": 1,
+                    "latency_ms": 2.5,
+                    "loss_pct": 0.0,
+                },
+                {
+                    "ts": now_ts - 60,
+                    "probe_type": "icmp_v4",
+                    "target": "1.1.1.1",
+                    "ok": 1,
+                    "latency_ms": 150.0,  # >= 100ms -> warn slot
+                    "loss_pct": 0.0,
+                    "jitter_ms": 3.0,
+                },
+                {
+                    "ts": now_ts - 60,
+                    "probe_type": "dns_router",
+                    "target": "192.168.0.1",
+                    "ok": 0,
+                    "error": "timeout",
+                },
+            ],
+            reboots=[{"ts": now_ts - 90, "attempt": 1, "off_duration_seconds": 30, "reason": "router_down"}],
+        )
+        inc_id = store.open_incident("dns_router_fail", "192.168.0.1", "critical", started_at=now_ts - 300)
+        store.open_incident("external_v4_quality", "1.1.1.1", "warn", started_at=now_ts - 60)
+        store.resolve_incident(inc_id, resolved_at=now_ts - 200, summary="ok")
+        store.record_wan_ip(4, "203.0.113.10", source="https://api.ipify.org", ts=now_ts - 500)
+        store.record_wan_ip(4, "203.0.113.20", source="https://api.ipify.org", ts=now_ts - 100)
+        store.compute_hourly_rollups()
+        store.compute_daily_rollups()
+
+
+def test_quality_endpoints_populated_etag_and_validation(tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setenv("ROUTER_MONITOR_DASHBOARD_ALLOW_NO_AUTH", "1")
+    db_path = tmp_path / "monitor.db"
+    now_dt = datetime.now().astimezone()
+    _populate_quality_db(db_path, now_dt)
+
+    cfg = make_config(tmp_path)
+    cfg.storage.enabled = True
+    cfg.storage.sqlite_path = str(db_path)
+
+    server, port, thread = _start_server(cfg)
+    try:
+        # 1. /api/quality/overview + ETag 304
+        st, hdrs, body = _http_get(port, "/api/quality/overview")
+        assert st == 200
+        ov = json.loads(body.decode("utf-8"))
+        assert ov["enabled"] is True and ov["available"] is True
+        assert ov["latest"]["icmp_router"]["latency_ms"] == 2.5
+        assert ov["latest"]["icmp_v4"]["latency_ms"] == 150.0
+        assert ov["latest"]["icmp_v6"] is None
+        assert ov["wan_ip"]["v4"]["ip_address"] == "203.0.113.20"
+        assert len(ov["open_incidents"]) == 1
+        bars = ov["status_bars_24h"]
+        assert bars["slot_minutes"] == 30 and bars["slots_count"] == 48
+        assert any(s["status"] == "ok" for s in bars["series"]["icmp_router"])
+        assert any(s["status"] == "warn" for s in bars["series"]["icmp_v4"])
+        assert any(s["status"] == "down" for s in bars["series"]["dns_router"])
+
+        st304, _, body304 = _http_get(
+            port, "/api/quality/overview", headers={"If-None-Match": hdrs["ETag"]}
+        )
+        assert st304 == 304 and body304 == b""
+
+        # 2. /api/quality/timeseries across ranges
+        for rng in ("1h", "24h", "7d", "30d"):
+            st_ts, _, b_ts = _http_get(port, f"/api/quality/timeseries?probe=icmp_v4&range={rng}")
+            assert st_ts == 200
+            ts_data = json.loads(b_ts.decode("utf-8"))
+            assert ts_data["probe"] == "icmp_v4" and ts_data["range"] == rng
+            assert len(ts_data["points"]) >= 1
+            assert len(ts_data["reboots"]) == 1
+
+        # 3. /api/incidents and /api/wan-ip
+        st_inc, _, b_inc = _http_get(port, "/api/incidents?limit=10")
+        assert st_inc == 200 and len(json.loads(b_inc.decode("utf-8"))) == 2
+
+        st_wan, _, b_wan = _http_get(port, "/api/wan-ip?limit=10")
+        assert st_wan == 200
+        wan_data = json.loads(b_wan.decode("utf-8"))
+        assert wan_data["latest"]["v4"]["ip_address"] == "203.0.113.20"
+        assert len(wan_data["history"]) == 2
+
+        # 4. 400 validation errors
+        for bad_path in (
+            "/api/quality/timeseries?probe=bogus&range=24h",
+            "/api/quality/timeseries?probe=icmp_v4&range=99d",
+            "/api/incidents?limit=0",
+            "/api/incidents?limit=abc",
+            "/api/wan-ip?limit=-1",
+        ):
+            st_bad, _, _ = _http_get(port, bad_path)
+            assert st_bad == 400
+    finally:
+        _stop_server(server, thread)
+
+    # 5. Read-only directory (0555) + read-only DB (0444) compatibility
+    if os.name == "posix" and os.geteuid() != 0:
+        ro_dir = tmp_path / "ro_dir"
+        ro_dir.mkdir()
+        ro_db = ro_dir / "ro.db"
+        _populate_quality_db(ro_db, now_dt)
+        os.chmod(ro_db, 0o444)
+        os.chmod(ro_dir, 0o555)
+        try:
+            cfg_ro = make_config(tmp_path)
+            cfg_ro.storage.enabled = True
+            cfg_ro.storage.sqlite_path = str(ro_db)
+            srv_ro, port_ro, th_ro = _start_server(cfg_ro)
+            try:
+                st_ro, _, b_ro = _http_get(port_ro, "/api/quality/overview")
+                assert st_ro == 200
+                assert json.loads(b_ro.decode("utf-8"))["available"] is True
+            finally:
+                _stop_server(srv_ro, th_ro)
+        finally:
+            os.chmod(ro_dir, 0o755)
+
+
+def test_quality_endpoints_missing_db_graceful_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROUTER_MONITOR_DASHBOARD_ALLOW_NO_AUTH", "1")
+    cfg = make_config(tmp_path)
+    cfg.storage.enabled = True
+    cfg.storage.sqlite_path = str(tmp_path / "does_not_exist.db")
+
+    server, port, thread = _start_server(cfg)
+    try:
+        st1, _, b1 = _http_get(port, "/api/quality/overview")
+        assert st1 == 200
+        d1 = json.loads(b1.decode("utf-8"))
+        assert d1["enabled"] is True and d1["available"] is False
+        assert d1["open_incidents"] == []
+
+        st2, _, b2 = _http_get(port, "/api/quality/timeseries?probe=icmp_v4&range=1h")
+        assert st2 == 200 and json.loads(b2.decode("utf-8"))["points"] == []
+
+        st3, _, b3 = _http_get(port, "/api/incidents")
+        assert st3 == 200 and json.loads(b3.decode("utf-8")) == []
+
+        st4, _, b4 = _http_get(port, "/api/wan-ip")
+        assert st4 == 200 and json.loads(b4.decode("utf-8")) == {"latest": {"v4": None, "v6": None}, "history": []}
+    finally:
+        _stop_server(server, thread)
+
+
+def test_quality_timeseries_downsamples_large_datasets(tmp_path):
+    from router_monitor.storage import SqliteStore
+
+    db_path = tmp_path / "big.db"
+    now_dt = datetime.now().astimezone()
+    now_ts = now_dt.timestamp()
+    with SqliteStore(db_path) as store:
+        store.insert_probe_samples(
+            [
+                {
+                    "ts": now_ts - 3500 + i * 5,
+                    "probe_type": "icmp_v4",
+                    "target": "1.1.1.1",
+                    "ok": 1,
+                    "latency_ms": 10.0 + (i % 5),
+                    "loss_pct": 0.0,
+                }
+                for i in range(600)
+            ]
+        )
+    cfg = make_config(tmp_path)
+    cfg.storage.enabled = True
+    cfg.storage.sqlite_path = str(db_path)
+    svc = DashboardService(cfg)
+    resp = svc.get_quality_timeseries("icmp_v4", "1h", now=now_dt)
+    assert len(resp.data["points"]) <= 300
+

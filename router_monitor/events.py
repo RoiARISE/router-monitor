@@ -59,6 +59,9 @@ class EventName(str, Enum):
     PENDING_NOTIFICATIONS_DROPPED = "pending_notifications_dropped"
     NOTIFY_PENDING_DROPPED = "notify_pending_dropped"
     NOTIFY_PERMANENT_ERROR_DROPPED = "notify_permanent_error_dropped"
+    QUALITY_DEGRADED = "quality_degraded"
+    QUALITY_RECOVERED = "quality_recovered"
+    WAN_IP_CHANGED = "wan_ip_changed"
 
 
 EVENT_META: Dict[str, Dict[str, str]] = {
@@ -113,6 +116,9 @@ EVENT_META: Dict[str, Dict[str, str]] = {
     EventName.PENDING_NOTIFICATIONS_DROPPED.value:                      {"label": "保留通知破棄",                   "badge": "badge-orange", "cli_style": "yellow"},
     EventName.NOTIFY_PENDING_DROPPED.value:                             {"label": "保留キュー上限超過破棄",         "badge": "badge-orange", "cli_style": "yellow"},
     EventName.NOTIFY_PERMANENT_ERROR_DROPPED.value:                     {"label": "通知恒久エラー破棄",             "badge": "badge-red",    "cli_style": "red"},
+    EventName.QUALITY_DEGRADED.value:                                   {"label": "回線品質の悪化を検知",           "badge": "badge-orange", "cli_style": "yellow"},
+    EventName.QUALITY_RECOVERED.value:                                  {"label": "回線品質が復旧",                 "badge": "badge-green",  "cli_style": "green"},
+    EventName.WAN_IP_CHANGED.value:                                     {"label": "WAN グローバル IP 変更",         "badge": "badge-blue",   "cli_style": "cyan"},
 }
 
 EVENT_BADGES: Dict[str, str] = {k: v["badge"] for k, v in EVENT_META.items()}

@@ -240,3 +240,49 @@ def test_format_check_results_standalone_pure_function():
     assert "修正方法" in out_err
     assert "エラーがあります" in out_err
 
+
+
+def test_check_env_reports_sqlite_storage_and_icmp_quality(tmp_path):
+    cfg_p, env_p = _prepare(tmp_path)
+    checker = EnvChecker()
+    assert checker.run(cfg_p, env_p) == 0
+    out = checker.format_results(use_color=False)
+    assert "SQLite ストレージ有効" in out
+    assert "ICMP 品質監視: count=1" in out
+
+
+def test_check_env_storage_disabled_and_bad_path(tmp_path):
+    cfg_p, env_p = _prepare(tmp_path, VALID_YAML + "\nstorage:\n  enabled: false\n")
+    checker = EnvChecker()
+    assert checker.run(cfg_p, env_p) == 0
+    assert "SQLite ストレージは無効" in checker.format_results(use_color=False)
+
+    cfg_p, env_p = _prepare(
+        tmp_path, VALID_YAML + "\nstorage:\n  sqlite_path: \"data/events.jsonl\"\n"
+    )
+    assert EnvChecker().run(cfg_p, env_p) != 0
+
+
+def test_check_env_reports_phase2_quality_probes(tmp_path):
+    cfg_p, env_p = _prepare(
+        tmp_path,
+        VALID_YAML
+        + """
+quality_monitor:
+  dns:
+    enabled: true
+  http:
+    enabled: true
+    targets:
+      - name: "CF"
+        url: "https://1.1.1.1/cdn-cgi/trace"
+  wan_ip:
+    enabled: true
+""",
+    )
+    checker = EnvChecker()
+    assert checker.run(cfg_p, env_p) == 0
+    out = checker.format_results(use_color=False)
+    assert "DNS 品質監視: 有効" in out
+    assert "HTTP 品質監視: 有効" in out
+    assert "WAN IP 監視: 有効" in out

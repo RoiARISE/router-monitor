@@ -8,6 +8,7 @@ config.yaml (非機密設定) と .env (機密情報: トークン、Webhook URL
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -119,6 +120,76 @@ class ArpConfig:
 
 
 @dataclass
+class StorageConfig:
+    enabled: bool = True
+    sqlite_path: Optional[str] = None
+    raw_retention_days: int = 30
+    keep_jsonl_mirror: bool = True
+
+
+@dataclass
+class IcmpQualityConfig:
+    count: int = 1
+    interval_ms: int = 200
+    external_v6: List[str] = field(default_factory=list)
+
+
+@dataclass
+class DnsQualityConfig:
+    enabled: bool = False
+    interval_seconds: int = 60
+    query_domain: str = "example.com"
+    check_router_dns: bool = True
+    external_servers: List[str] = field(default_factory=lambda: ["1.1.1.1", "8.8.8.8"])
+    timeout_seconds: int = 2
+
+
+@dataclass
+class HttpTargetConfig:
+    name: str
+    url: str
+    expected_status: List[int] = field(default_factory=lambda: [200, 204])
+
+
+@dataclass
+class HttpQualityConfig:
+    enabled: bool = False
+    interval_seconds: int = 60
+    targets: List[HttpTargetConfig] = field(default_factory=list)
+    timeout_seconds: int = 5
+
+
+@dataclass
+class WanIpQualityConfig:
+    enabled: bool = False
+    interval_seconds: int = 600
+    v4_url: str = "https://api.ipify.org"
+    v6_url: str = ""
+    timeout_seconds: int = 5
+
+
+@dataclass
+class QualityThresholdsConfig:
+    consecutive_alert: int = 3
+    consecutive_recover: int = 3
+    router_rtt_warn_ms: float = 30.0
+    external_rtt_warn_ms: float = 100.0
+    jitter_warn_ms: float = 30.0
+    packet_loss_warn_pct: float = 20.0
+    dns_warn_ms: float = 200.0
+    http_warn_ms: float = 2000.0
+
+
+@dataclass
+class QualityMonitorConfig:
+    icmp: IcmpQualityConfig = field(default_factory=IcmpQualityConfig)
+    dns: DnsQualityConfig = field(default_factory=DnsQualityConfig)
+    http: HttpQualityConfig = field(default_factory=HttpQualityConfig)
+    wan_ip: WanIpQualityConfig = field(default_factory=WanIpQualityConfig)
+    thresholds: QualityThresholdsConfig = field(default_factory=QualityThresholdsConfig)
+
+
+@dataclass
 class Config:
     ping_targets: PingTargets
     thresholds: Thresholds
@@ -128,6 +199,8 @@ class Config:
     notify: NotifyConfig
     logging: LoggingConfig
     arp: ArpConfig = field(default_factory=ArpConfig)
+    storage: StorageConfig = field(default_factory=StorageConfig)
+    quality_monitor: QualityMonitorConfig = field(default_factory=QualityMonitorConfig)
 
 
 AppConfig = Config
@@ -159,6 +232,24 @@ def _require_dict(obj, name: str) -> dict:
 
 def _is_strict_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_strict_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _is_valid_domain(value: object) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    if value != value.strip() or value.startswith("-"):
+        return False
+    if any(ch.isspace() for ch in value) or _has_control_chars(value):
+        return False
+    return len(value) <= 253 and bool(_HOSTNAME_RE.match(value))
 
 
 def _has_control_chars(value: str) -> bool:
@@ -393,6 +484,127 @@ def load_config(
             interface=arp_iface,
         )
 
+        storage_raw_obj = raw.get("storage")
+        storage_raw = _require_dict({} if storage_raw_obj is None else storage_raw_obj, "storage")
+        sqlite_raw = storage_raw.get("sqlite_path")
+        if sqlite_raw is None:
+            sqlite_path: Optional[str] = None
+            if storage_raw.get("enabled", True) is True:
+                sqlite_path = str(events_p.with_name("monitor.db"))
+        elif isinstance(sqlite_raw, str) and sqlite_raw.strip() and not _has_control_chars(sqlite_raw):
+            sqlite_p = Path(sqlite_raw)
+            if not sqlite_p.is_absolute():
+                sqlite_p = base_dir / sqlite_p
+            sqlite_path = str(sqlite_p)
+        else:
+            sqlite_path = sqlite_raw  # _validate() が不正値として報告する
+        storage_cfg = StorageConfig(
+            enabled=_require_bool(storage_raw, "enabled", True, "storage.enabled"),
+            sqlite_path=sqlite_path,
+            raw_retention_days=storage_raw.get("raw_retention_days", 30),
+            keep_jsonl_mirror=_require_bool(
+                storage_raw, "keep_jsonl_mirror", True, "storage.keep_jsonl_mirror"
+            ),
+        )
+
+        qm_raw_obj = raw.get("quality_monitor")
+        qm_raw = _require_dict({} if qm_raw_obj is None else qm_raw_obj, "quality_monitor")
+        icmp_raw_obj = qm_raw.get("icmp")
+        icmp_raw = _require_dict({} if icmp_raw_obj is None else icmp_raw_obj, "quality_monitor.icmp")
+        v6_raw = icmp_raw.get("external_v6")
+        if v6_raw is None:
+            v6_raw = []
+        if not isinstance(v6_raw, list):
+            raise ValueError("quality_monitor.icmp.external_v6 はリストである必要があります")
+
+        dns_raw_obj = qm_raw.get("dns")
+        dns_raw = _require_dict({} if dns_raw_obj is None else dns_raw_obj, "quality_monitor.dns")
+        if "external_servers" not in dns_raw:
+            dns_ext_servers: List[str] = ["1.1.1.1", "8.8.8.8"]
+        else:
+            dns_ext_raw = dns_raw.get("external_servers")
+            if dns_ext_raw is None:
+                dns_ext_servers = []
+            elif isinstance(dns_ext_raw, list):
+                dns_ext_servers = list(dns_ext_raw)
+            else:
+                raise ValueError("quality_monitor.dns.external_servers はリストである必要があります")
+
+        http_raw_obj = qm_raw.get("http")
+        http_raw = _require_dict({} if http_raw_obj is None else http_raw_obj, "quality_monitor.http")
+        http_targets_raw = http_raw.get("targets")
+        if http_targets_raw is None:
+            http_targets: List[HttpTargetConfig] = []
+        elif isinstance(http_targets_raw, list):
+            http_targets = []
+            for idx, item in enumerate(http_targets_raw):
+                t_dict = _require_dict(item, f"quality_monitor.http.targets[{idx}]")
+                exp_raw = t_dict.get("expected_status", [200, 204])
+                if not isinstance(exp_raw, list):
+                    raise ValueError(
+                        f"quality_monitor.http.targets[{idx}].expected_status はリストである必要があります"
+                    )
+                http_targets.append(
+                    HttpTargetConfig(
+                        name=t_dict["name"],
+                        url=t_dict["url"],
+                        expected_status=list(exp_raw),
+                    )
+                )
+        else:
+            raise ValueError("quality_monitor.http.targets はリストである必要があります")
+
+        wan_raw_obj = qm_raw.get("wan_ip")
+        wan_raw = _require_dict({} if wan_raw_obj is None else wan_raw_obj, "quality_monitor.wan_ip")
+        v4_url_raw = wan_raw.get("v4_url", "https://api.ipify.org")
+        v6_url_raw = wan_raw.get("v6_url", "")
+
+        thr_raw_obj = qm_raw.get("thresholds")
+        thr_raw = _require_dict(
+            {} if thr_raw_obj is None else thr_raw_obj, "quality_monitor.thresholds"
+        )
+
+        quality_cfg = QualityMonitorConfig(
+            icmp=IcmpQualityConfig(
+                count=icmp_raw.get("count", 1),
+                interval_ms=icmp_raw.get("interval_ms", 200),
+                external_v6=list(v6_raw),
+            ),
+            dns=DnsQualityConfig(
+                enabled=_require_bool(dns_raw, "enabled", False, "quality_monitor.dns.enabled"),
+                interval_seconds=dns_raw.get("interval_seconds", 60),
+                query_domain=dns_raw.get("query_domain", "example.com"),
+                check_router_dns=_require_bool(
+                    dns_raw, "check_router_dns", True, "quality_monitor.dns.check_router_dns"
+                ),
+                external_servers=dns_ext_servers,
+                timeout_seconds=dns_raw.get("timeout_seconds", 2),
+            ),
+            http=HttpQualityConfig(
+                enabled=_require_bool(http_raw, "enabled", False, "quality_monitor.http.enabled"),
+                interval_seconds=http_raw.get("interval_seconds", 60),
+                targets=http_targets,
+                timeout_seconds=http_raw.get("timeout_seconds", 5),
+            ),
+            wan_ip=WanIpQualityConfig(
+                enabled=_require_bool(wan_raw, "enabled", False, "quality_monitor.wan_ip.enabled"),
+                interval_seconds=wan_raw.get("interval_seconds", 600),
+                v4_url="" if v4_url_raw is None else v4_url_raw,
+                v6_url="" if v6_url_raw is None else v6_url_raw,
+                timeout_seconds=wan_raw.get("timeout_seconds", 5),
+            ),
+            thresholds=QualityThresholdsConfig(
+                consecutive_alert=thr_raw.get("consecutive_alert", 3),
+                consecutive_recover=thr_raw.get("consecutive_recover", 3),
+                router_rtt_warn_ms=thr_raw.get("router_rtt_warn_ms", 30.0),
+                external_rtt_warn_ms=thr_raw.get("external_rtt_warn_ms", 100.0),
+                jitter_warn_ms=thr_raw.get("jitter_warn_ms", 30.0),
+                packet_loss_warn_pct=thr_raw.get("packet_loss_warn_pct", 20.0),
+                dns_warn_ms=thr_raw.get("dns_warn_ms", 200.0),
+                http_warn_ms=thr_raw.get("http_warn_ms", 2000.0),
+            ),
+        )
+
     except KeyError as exc:
         raise ValueError(f"必須の設定キーが不足しています: {exc}") from exc
 
@@ -405,6 +617,8 @@ def load_config(
         notify=notify,
         logging=logging_cfg,
         arp=arp_cfg,
+        storage=storage_cfg,
+        quality_monitor=quality_cfg,
     )
 
     _validate(config, require_secrets=require_secrets)
@@ -540,6 +754,136 @@ def _validate(config: Config, *, require_secrets: bool = True) -> None:
             if se_resolved == rb_resolved:
                 problems.append("logging.state_events_path と logging.reboots_path に同じパスは指定できません")
 
+    # ストレージ (SQLite) 設定
+    st = config.storage
+    if not isinstance(st.enabled, bool):
+        problems.append("storage.enabled は真偽値 (true/false) である必要があります")
+    if not isinstance(st.keep_jsonl_mirror, bool):
+        problems.append("storage.keep_jsonl_mirror は真偽値 (true/false) である必要があります")
+    if not _is_strict_int(st.raw_retention_days) or st.raw_retention_days < 1:
+        problems.append("storage.raw_retention_days は 1 以上の整数である必要があります")
+    if st.sqlite_path is not None:
+        if not isinstance(st.sqlite_path, str) or not st.sqlite_path.strip():
+            problems.append("storage.sqlite_path は空でない文字列である必要があります")
+        elif _has_control_chars(st.sqlite_path):
+            problems.append("storage.sqlite_path に制御文字を含めることはできません")
+        else:
+            db_resolved = Path(st.sqlite_path).resolve()
+            for label, other in (
+                ("logging.events_path", config.logging.events_path),
+                ("logging.reboots_path", config.logging.reboots_path),
+                ("logging.state_events_path", config.logging.state_events_path),
+            ):
+                if isinstance(other, (str, Path)) and str(other).strip():
+                    if Path(other).resolve() == db_resolved:
+                        problems.append(f"storage.sqlite_path と {label} に同じパスは指定できません")
+
+    # 品質監視 (ICMP) 設定
+    ic = config.quality_monitor.icmp
+    if not _is_strict_int(ic.count) or not 1 <= ic.count <= 20:
+        problems.append("quality_monitor.icmp.count は 1〜20 の整数である必要があります")
+    if not _is_strict_int(ic.interval_ms) or not 200 <= ic.interval_ms <= 5000:
+        problems.append("quality_monitor.icmp.interval_ms は 200〜5000 の整数である必要があります")
+    if not isinstance(ic.external_v6, list):
+        problems.append("quality_monitor.icmp.external_v6 はリストである必要があります")
+    else:
+        for h in ic.external_v6:
+            if not _is_valid_host(h):
+                problems.append(f"quality_monitor.icmp.external_v6 に不正なホスト指定があります: {h!r}")
+
+    # 品質監視 (DNS) 設定
+    dns = config.quality_monitor.dns
+    if not isinstance(dns.enabled, bool):
+        problems.append("quality_monitor.dns.enabled は真偽値 (true/false) である必要があります")
+    if not isinstance(dns.check_router_dns, bool):
+        problems.append("quality_monitor.dns.check_router_dns は真偽値 (true/false) である必要があります")
+    if not _is_strict_int(dns.interval_seconds) or dns.interval_seconds < 5:
+        problems.append("quality_monitor.dns.interval_seconds は 5 以上の整数である必要があります")
+    if not _is_strict_int(dns.timeout_seconds) or dns.timeout_seconds < 1:
+        problems.append("quality_monitor.dns.timeout_seconds は 1 以上の整数である必要があります")
+    if not _is_valid_domain(dns.query_domain):
+        problems.append(f"quality_monitor.dns.query_domain の形式が不正です: {dns.query_domain!r}")
+    if not isinstance(dns.external_servers, list):
+        problems.append("quality_monitor.dns.external_servers はリストである必要があります")
+    else:
+        for srv in dns.external_servers:
+            if not _is_valid_host(srv):
+                problems.append(f"quality_monitor.dns.external_servers に不正なホスト指定があります: {srv!r}")
+    if dns.enabled is True and not dns.check_router_dns and not dns.external_servers:
+        problems.append(
+            "quality_monitor.dns.enabled=true の場合、check_router_dns=true または external_servers を 1 件以上指定してください"
+        )
+
+    # 品質監視 (HTTP) 設定
+    http = config.quality_monitor.http
+    if not isinstance(http.enabled, bool):
+        problems.append("quality_monitor.http.enabled は真偽値 (true/false) である必要があります")
+    if not _is_strict_int(http.interval_seconds) or http.interval_seconds < 5:
+        problems.append("quality_monitor.http.interval_seconds は 5 以上の整数である必要があります")
+    if not _is_strict_int(http.timeout_seconds) or http.timeout_seconds < 1:
+        problems.append("quality_monitor.http.timeout_seconds は 1 以上の整数である必要があります")
+    if not isinstance(http.targets, list):
+        problems.append("quality_monitor.http.targets はリストである必要があります")
+    else:
+        for idx, tgt in enumerate(http.targets):
+            if not isinstance(tgt, HttpTargetConfig):
+                problems.append(f"quality_monitor.http.targets[{idx}] が HttpTargetConfig ではありません")
+                continue
+            if not isinstance(tgt.name, str) or not tgt.name.strip() or _has_control_chars(tgt.name):
+                problems.append(f"quality_monitor.http.targets[{idx}].name は制御文字を含まない空でない文字列である必要があります")
+            if not isinstance(tgt.url, str) or _has_control_chars(tgt.url) or not _is_valid_http_url(tgt.url):
+                problems.append(f"quality_monitor.http.targets[{idx}].url は有効な http:// または https:// URL である必要があります")
+            if not isinstance(tgt.expected_status, list) or not tgt.expected_status:
+                problems.append(f"quality_monitor.http.targets[{idx}].expected_status は空でないリストである必要があります")
+            else:
+                for code in tgt.expected_status:
+                    if not _is_strict_int(code) or not 100 <= code <= 599:
+                        problems.append(
+                            f"quality_monitor.http.targets[{idx}].expected_status に不正なステータスコードがあります: {code!r}"
+                        )
+    if http.enabled is True and not http.targets:
+        problems.append("quality_monitor.http.enabled=true の場合、targets を 1 件以上指定してください")
+
+    # 品質監視 (WAN IP) 設定
+    wan = config.quality_monitor.wan_ip
+    if not isinstance(wan.enabled, bool):
+        problems.append("quality_monitor.wan_ip.enabled は真偽値 (true/false) である必要があります")
+    if not _is_strict_int(wan.interval_seconds) or wan.interval_seconds < 5:
+        problems.append("quality_monitor.wan_ip.interval_seconds は 5 以上の整数である必要があります")
+    if not _is_strict_int(wan.timeout_seconds) or wan.timeout_seconds < 1:
+        problems.append("quality_monitor.wan_ip.timeout_seconds は 1 以上の整数である必要があります")
+    for url_field, url_val in (("v4_url", wan.v4_url), ("v6_url", wan.v6_url)):
+        if not isinstance(url_val, str):
+            problems.append(f"quality_monitor.wan_ip.{url_field} は文字列である必要があります")
+        elif url_val:
+            if _has_control_chars(url_val) or not _is_valid_http_url(url_val):
+                problems.append(
+                    f"quality_monitor.wan_ip.{url_field} は有効な http:// または https:// URL である必要があります"
+                )
+    if wan.enabled is True and not (
+        (isinstance(wan.v4_url, str) and bool(wan.v4_url.strip()))
+        or (isinstance(wan.v6_url, str) and bool(wan.v6_url.strip()))
+    ):
+        problems.append("quality_monitor.wan_ip.enabled=true の場合、v4_url または v6_url のいずれかを指定してください")
+
+    # 品質監視 (しきい値) 設定
+    thr = config.quality_monitor.thresholds
+    if not _is_strict_int(thr.consecutive_alert) or thr.consecutive_alert < 1:
+        problems.append("quality_monitor.thresholds.consecutive_alert は 1 以上の整数である必要があります")
+    if not _is_strict_int(thr.consecutive_recover) or thr.consecutive_recover < 1:
+        problems.append("quality_monitor.thresholds.consecutive_recover は 1 以上の整数である必要があります")
+    for thr_field, thr_val in (
+        ("router_rtt_warn_ms", thr.router_rtt_warn_ms),
+        ("external_rtt_warn_ms", thr.external_rtt_warn_ms),
+        ("jitter_warn_ms", thr.jitter_warn_ms),
+        ("dns_warn_ms", thr.dns_warn_ms),
+        ("http_warn_ms", thr.http_warn_ms),
+    ):
+        if not _is_strict_number(thr_val) or float(thr_val) <= 0:
+            problems.append(f"quality_monitor.thresholds.{thr_field} は 0 より大きい数値である必要があります")
+    if not _is_strict_number(thr.packet_loss_warn_pct) or not 0 < float(thr.packet_loss_warn_pct) <= 100:
+        problems.append("quality_monitor.thresholds.packet_loss_warn_pct は 0 より大きく 100 以下の数値である必要があります")
+
     # ARP 設定
     if config.arp.interface:
         if not _is_valid_interface(config.arp.interface):
@@ -550,6 +894,63 @@ def _validate(config: Config, *, require_secrets: bool = True) -> None:
 
     if problems:
         raise ValueError("設定のバリデーションに失敗しました:\n  - " + "\n  - ".join(problems))
+
+
+def _diagnose_storage_and_quality(cfg: Config) -> List[ConfigDiagnostic]:
+    out: List[ConfigDiagnostic] = []
+    st = cfg.storage
+    if not st.enabled or not st.sqlite_path:
+        out.append(ConfigDiagnostic(level="ok", category="storage", message="SQLite ストレージは無効です (JSONL のみ使用)"))
+    else:
+        db = Path(st.sqlite_path)
+        parent = db.parent.resolve()
+        if db.is_dir():
+            out.append(ConfigDiagnostic(
+                level="error", category="storage",
+                message=f"storage.sqlite_path にディレクトリが指定されています ({db})",
+                hint="ファイルパスを指定してください"))
+        elif not parent.exists():
+            out.append(ConfigDiagnostic(
+                level="warn", category="storage",
+                message=f"SQLite 保存先ディレクトリが存在しません ({parent})",
+                hint=f"`mkdir -p {parent}` を実行してください（起動時に自動作成される場合もあります）"))
+        elif not os.access(parent, os.W_OK | os.X_OK):
+            out.append(ConfigDiagnostic(
+                level="error", category="storage",
+                message=f"SQLite 保存先ディレクトリへの書き込み権限がありません ({parent})",
+                hint="ディレクトリの所有者・パーミッションを確認してください"))
+        else:
+            out.append(ConfigDiagnostic(
+                level="ok", category="storage",
+                message=f"SQLite ストレージ有効: {db} (生データ保持 {st.raw_retention_days} 日)"))
+    ic = cfg.quality_monitor.icmp
+    msg = f"ICMP 品質監視: count={ic.count}, interval_ms={ic.interval_ms}, IPv6 ターゲット {len(ic.external_v6)} 件"
+    out.append(ConfigDiagnostic(level="ok", category="quality_monitor", message=msg))
+    dns = cfg.quality_monitor.dns
+    if dns.enabled:
+        dns_msg = (
+            f"DNS 品質監視: 有効 (interval={dns.interval_seconds}s, domain={dns.query_domain}, "
+            f"router_dns={dns.check_router_dns}, external={len(dns.external_servers)} 件)"
+        )
+    else:
+        dns_msg = "DNS 品質監視: 無効"
+    out.append(ConfigDiagnostic(level="ok", category="quality_monitor", message=dns_msg))
+    http = cfg.quality_monitor.http
+    if http.enabled:
+        http_msg = f"HTTP 品質監視: 有効 (interval={http.interval_seconds}s, ターゲット {len(http.targets)} 件)"
+    else:
+        http_msg = "HTTP 品質監視: 無効"
+    out.append(ConfigDiagnostic(level="ok", category="quality_monitor", message=http_msg))
+    wan = cfg.quality_monitor.wan_ip
+    if wan.enabled:
+        wan_msg = (
+            f"WAN IP 監視: 有効 (interval={wan.interval_seconds}s, "
+            f"v4={'あり' if wan.v4_url else 'なし'}, v6={'あり' if wan.v6_url else 'なし'})"
+        )
+    else:
+        wan_msg = "WAN IP 監視: 無効"
+    out.append(ConfigDiagnostic(level="ok", category="quality_monitor", message=wan_msg))
+    return out
 
 
 def diagnose_config(
@@ -907,4 +1308,5 @@ def diagnose_config(
                 )
             )
 
+    diagnostics.extend(_diagnose_storage_and_quality(cfg))
     return cfg, diagnostics

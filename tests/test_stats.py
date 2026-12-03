@@ -80,6 +80,7 @@ def test_get_daily_ping_stats_fast_path_from_state_events_and_fallback(tmp_path)
     import json
     from datetime import date as ddate
     from unittest.mock import patch
+
     from router_monitor.stats import get_daily_ping_stats
 
     jst = timezone(timedelta(hours=9))
@@ -171,4 +172,69 @@ def test_get_daily_ping_stats_fast_path_from_state_events_and_fallback(tmp_path)
         today=ddate(2026, 6, 20),
     )
     assert res_today == {"total_cycles": 1, "router_false": 0, "external_false": 1}
+
+
+def test_get_daily_quality_stats_missing_db_returns_empty(tmp_path):
+    from router_monitor.stats import get_daily_quality_stats
+
+    assert get_daily_quality_stats(tmp_path / "nonexistent.db", "2026-06-20") == {}
+
+
+def test_get_daily_quality_stats_and_format_message(tmp_path):
+    from datetime import timezone
+
+    from router_monitor.stats import format_daily_stability_message, get_daily_quality_stats
+    from router_monitor.storage import SqliteStore
+
+    jst = timezone(timedelta(hours=9))
+    target_dt = datetime(2026, 6, 20, 12, 0, tzinfo=jst)
+    ts_in_day = datetime(2026, 6, 20, 10, 0, tzinfo=jst).timestamp()
+    ts_prev_day = datetime(2026, 6, 19, 23, 0, tzinfo=jst).timestamp()
+
+    db_path = tmp_path / "monitor.db"
+    with SqliteStore(db_path) as store:
+        store.insert_probe_samples(
+            [
+                {"ts": ts_in_day, "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": 1, "latency_ms": 10.0, "loss_pct": 0.0, "jitter_ms": 1.0},
+                {"ts": ts_in_day + 1, "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": 1, "latency_ms": 20.0, "loss_pct": 10.0, "jitter_ms": 3.0},
+                {"ts": ts_in_day, "probe_type": "icmp_v6", "target": "2606:4700:4700::1111", "ok": 1, "latency_ms": 12.0, "loss_pct": 0.0, "jitter_ms": 0.5},
+                {"ts": ts_in_day, "probe_type": "dns_router", "target": "192.168.0.1", "ok": 1, "latency_ms": 3.0},
+                {"ts": ts_in_day, "probe_type": "dns_ext", "target": "1.1.1.1", "ok": 0, "latency_ms": None},
+                {"ts": ts_in_day, "probe_type": "http", "target": "Cloudflare", "ok": 1, "latency_ms": 50.0, "status_code": 200},
+                {"ts": ts_prev_day, "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": 1, "latency_ms": 99.0},
+            ]
+        )
+        store.open_incident("high_latency", "1.1.1.1", "warn", started_at=ts_in_day, peak_value=150.0, summary="slow")
+        # Initial WAN IP (previous_ip=None) should NOT count as a change
+        store.record_wan_ip(4, "203.0.113.1", ts=ts_in_day - 60)
+        # Actual WAN IP change
+        store.record_wan_ip(4, "203.0.113.2", ts=ts_in_day + 60)
+
+    qstats = get_daily_quality_stats(db_path, target_dt)
+    assert qstats["has_data"] is True
+    assert qstats["icmp_v4"]["samples"] == 2
+    assert qstats["icmp_v4"]["avg_rtt_ms"] == 15.0
+    assert qstats["icmp_v4"]["p95_rtt_ms"] == 20.0
+    assert qstats["icmp_v4"]["avg_loss_pct"] == 5.0
+    assert qstats["icmp_v6"]["samples"] == 1
+    assert qstats["dns_router"] == {"samples": 1, "fail_count": 0, "avg_ms": 3.0}
+    assert qstats["dns_ext"] == {"samples": 1, "fail_count": 1, "avg_ms": None}
+    assert qstats["http"] == {"samples": 1, "fail_count": 0, "avg_ms": 50.0}
+    assert qstats["quality_incidents"] == 1
+    assert len(qstats["wan_ip_changes"]) == 1
+    assert qstats["wan_ip_changes"][0]["previous_ip"] == "203.0.113.1"
+    assert qstats["wan_ip_changes"][0]["ip_address"] == "203.0.113.2"
+
+    ping_stats = {"total_cycles": 100, "router_false": 0, "external_false": 0}
+    base_msg = format_daily_stability_message(ping_stats, target_dt)
+    assert format_daily_stability_message(ping_stats, target_dt, quality_stats={"has_data": False}) == base_msg
+
+    full_msg = format_daily_stability_message(ping_stats, target_dt, quality_stats=qstats)
+    assert full_msg.startswith(base_msg + "\n")
+    assert "IPv4品質:" in full_msg
+    assert "IPv6品質:" in full_msg
+    assert "DNS:" in full_msg
+    assert "HTTP:" in full_msg
+    assert "品質インシデント: 1件" in full_msg
+    assert "203.0.113.1→203.0.113.2" in full_msg
 

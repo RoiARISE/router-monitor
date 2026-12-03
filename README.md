@@ -10,8 +10,11 @@
 
 ## 主な機能
 
-- **死活監視 (Ping/ARP)**
-  - ルーター自身（LAN）と外部のパブリックDNS（1.1.1.1や8.8.8.8など）へPingを打ち、疎通の成否に加えて RTT（応答時間 ms）も記録します。
+- **死活監視・回線品質監視 (ICMP / DNS / HTTP / WAN IP)**
+  - ルーター自身（LAN）と外部（IPv4 / IPv6）へ複数パケットの Ping を送信し、疎通の成否に加えて RTT（min/avg/max）・パケットロス率・ジッター（mdev）を計測します。**自動再起動トリガーは厳格に従来の ICMP 疎通断（`received == 0`）のみに限定**されており、部分的なパケロスだけでは再起動は発火しません。
+  - オプトインの `quality_monitor` により、**DNS 解決監視**（純 Python RFC 1035 UDP でルーター DNS と外部 DNS を比較）、**IPv4 / IPv6 片系断検知**、**HTTP/HTTPS L7 到達性監視**、**WAN グローバル IP 変化検知**（DB 記録＋日次レポート集約のみ・即時通知なし）を実行できます。
+- **品質評価・相関エンジン (`QualityEvaluator`)**
+  - 静的しきい値＋連続回数（ヒステリシス）で品質悪化・復旧を判定し、ルーター障害・外部全断・NIC リンクダウン中の**根本原因によるアラート抑制**で通知ストームを防止します。
 - **自動復旧・電源制御 (Home Assistant連携)**
   - ネットワークの切断が設定されたしきい値（例：6回連続失敗）に達すると、Home Assistantを介してスマートプラグ（例: SwitchBot プラグミニ）をオフ・オンし、ルーターを強制再起動させます。
   - `SIGTERM` / `SIGINT` 受信時は実行中の電源サイクルが完了してから安全に終了するため、サービス停止時に電源 OFF のまま放置されません。
@@ -20,8 +23,9 @@
 - **通知・レポート (Discord / Misskey)**
   - 障害検知、再起動の実行、復旧の成功/失敗時にリアルタイムで通知を送信します。回線断などで送信に失敗した通知はメモリ上に保留され、外部疎通の回復時に自動で再送されます。
   - 毎日、前日のPing成功率や再起動回数をまとめた「日次安定性レポート」を送信します（0時跨ぎでサービスが再起動していた場合も起動時に未送信分を補完します）。
-- **ログと統計**
-  - すべてのイベントや再起動の記録を JSON Lines 形式（`events.jsonl`, `reboots.jsonl`）で保存し、障害の分析や日次レポートの生成に使用します。`events.jsonl` はサイズ上限に応じて自動で世代ローテーションされます。
+- **ハイブリッドストレージ・統計・Web ダッシュボード**
+  - すべてのイベント・再起動履歴を JSON Lines 形式（`events.jsonl`, `state_events.jsonl`, `reboots.jsonl`）で保存しつつ、**SQLite（`data/monitor.db`）**へ生サンプル・時間/日次ロールアップ・品質インシデント・WAN IP 履歴を蓄積します（`ProtectSystem=strict` の完全読み取り専用ダッシュボードと両立するため `journal_mode=DELETE` を採用）。
+  - Web ダッシュボードでは、品質サマリーカード、24時間（48スロット）ステータスバー、期間切替対応の軽量 SVG グラフ（再起動マーカー付き）、インシデントタイムライン、WAN IP 変更履歴を読み取り専用で閲覧できます。
 
 ---
 
@@ -186,6 +190,21 @@ MISSKEY_INSTANCE_URL=
 | `logging.events_backup_count` | ローテーション済みイベントログの保持世代数（デフォルト 5） |
 | `arp.enabled` | 診断用 ARP チェックを有効にするか（`true`/`false`、デフォルト `false`。再起動判断には影響しません） |
 | `arp.interface` | ARP チェックに使用するネットワークインターフェース名（デフォルト `eth0`） |
+| `storage.enabled` | SQLite ストレージを有効にするか（デフォルト `true`） |
+| `storage.sqlite_path` | SQLite DB ファイルパス（デフォルト `data/monitor.db`） |
+| `storage.raw_retention_days` | 生サンプル（`probe_samples`）の保持日数（デフォルト `30`、長期分はロールアップ保持） |
+| `storage.keep_jsonl_mirror` | 従来の JSONL ファイルへの併記を維持するか（デフォルト `true`） |
+| `quality_monitor.icmp.*` | 複数パケット ICMP 設定（`count`, `interval_ms`, `external_v6`） |
+| `quality_monitor.dns.*` | DNS 解決監視設定（`enabled`, `interval_seconds`, `query_domain`, `check_router_dns`, `external_servers`, `timeout_seconds`） |
+| `quality_monitor.http.*` | HTTP/HTTPS 到達性監視設定（`enabled`, `interval_seconds`, `targets`, `timeout_seconds`） |
+| `quality_monitor.wan_ip.*` | WAN IP 変化検知設定（`enabled`, `interval_seconds`, `v4_url`, `v6_url`, `timeout_seconds`） |
+| `quality_monitor.thresholds.*` | 品質アラートしきい値・連続回数（`consecutive_alert`, `consecutive_recover`, 各種 warn しきい値） |
+
+> [!TIP]
+> **既存 JSONL ログからの SQLite 移行**: 既存の `data/events.jsonl` / `data/reboots.jsonl` を `data/monitor.db` に取り込むには以下を実行します（べき等・破損行スキップ対応）：
+> ```bash
+> python3 -m router_monitor.storage.migrate_jsonl --events data/events.jsonl --reboots data/reboots.jsonl --db data/monitor.db
+> ```
 
 #### 3. データディレクトリの作成
 
@@ -498,16 +517,20 @@ mkdir -p data
   - `types.py`: 共通コールバック・プロトコル型エイリアス定義。
   - `config.py`: 設定ファイルの読み込み・バリデーション・構造化診断 API（`diagnose_config()`）。
   - `checkers.py`: Ping（並列実行・RTT計測含む）、ARP、NICリンクおよび Bluetooth 状態チェック。
+  - `scheduler.py`: 監視周期を妨げないマルチ間隔タスクスケジューラ（`TaskScheduler`）。
+  - `probes/`: 回線品質プローブ群（`icmp.py`, `dns.py`, `http.py`, `wan_ip.py`, `types.py`）。
+  - `quality/`: 品質評価・相関エンジン（`evaluator.py`, `signals.py`）。
+  - `storage/`: SQLite ストレージ基盤（`sqlite_store.py`）および JSONL 移行 CLI（`migrate_jsonl.py`）。
   - `events.py`: イベント種別・日本語ラベル・再起動理由のメタデータ定義。
   - `cli_utils.py`: CLI共通の引数・カラー・表示幅ヘルパー。
   - `logging_utils.py`: JSON Lines ログ出力（`state_events.jsonl` 併記対応）・ローテーション・逆順読み込み。
-  - `stats.py`: JSON Linesログからの日次レポート・安定性評価・最新監視稼働判定・再起動統計の算出。
-  - `dashboard_service.py`: Web ダッシュボードの集計・フィルタ・LRU キャッシュ・ETag 生成を担うサービス層。
+  - `stats.py`: JSON Lines / SQLite からの日次レポート・安定性評価・品質統計・再起動統計の算出。
+  - `dashboard_service.py`: Web ダッシュボードの集計・品質 API・LRU キャッシュ・ETag 生成を担う読み取り専用サービス層。
   - `state_machines/`: 障害検知や再起動のステートマシン（`router_sm.py`, `upstream_sm.py`）および通知文面プレゼンタ（`presenter.py`）。
   - `relay/`: Home Assistant API 経由のスマートプラグ制御（`Relay` Protocol / `RelayController`）。
   - `notify/`: Discord/Misskey への通知送信・夜間抑制・オフライン保留再送処理。
   - `web/`: Web ダッシュボードの静的アセット（`index.html`, `styles.css`, `app.js`）。
-- `data/`: `events.jsonl` / `state_events.jsonl` / `reboots.jsonl` などのログデータが保存されます。
+- `data/`: `monitor.db`（SQLite）および `events.jsonl` / `state_events.jsonl` / `reboots.jsonl` などのログデータが保存されます。
 - `tests/`: ユニットテスト群（共通フィクスチャ・環境変数隔離は `tests/conftest.py` に集約）。
 
 ### テスト実行方法

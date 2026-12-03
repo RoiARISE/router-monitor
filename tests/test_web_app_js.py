@@ -5,9 +5,9 @@ router_monitor/web/app.js の Node.js 実ランタイム単体テスト。
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -239,6 +239,140 @@ def test_error_banner_and_monitor_pill_recovery() -> None:
     assert.strictEqual(staleRecovered.dotError, true);
     assert.strictEqual(staleRecovered.pillText, stalePill.text);
     assert.strictEqual(staleRecovered.pillCls, stalePill.cls);
+    """
+    proc = _run_node(script)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_web_csp_and_html_sections() -> None:
+    html_path = APP_JS_PATH.with_name("index.html")
+    html = html_path.read_text(encoding="utf-8")
+    js = APP_JS_PATH.read_text(encoding="utf-8")
+
+    # CSP compliance: no inline style attributes or .style mutations
+    assert 'style="' not in html
+    assert ".style." not in js
+    assert "setAttribute('style'" not in js and 'setAttribute("style"' not in js
+    # Only dashboard-meta JSON script + external app.js script
+    assert html.count("<script") == 2
+
+    for required_id in (
+        'id="section-quality"',
+        'id="quality-cards"',
+        'id="quality-bars"',
+        'id="section-charts"',
+        'id="chart-rtt"',
+        'id="chart-loss"',
+        'id="chart-dns-http"',
+        'id="section-incidents"',
+        'id="incidents-body"',
+        'id="section-wan-ip"',
+        'id="wan-ip-body"',
+        'data-range="1h"',
+        'data-range="6h"',
+        'data-range="24h"',
+        'data-range="7d"',
+        'data-range="30d"',
+    ):
+        assert required_id in html, f"missing {required_id} in index.html"
+
+
+def test_quality_cards_polyline_and_xss_safe_dom_rendering() -> None:
+    script = f"""
+    const assert = require('assert');
+    const app = require({json.dumps(str(APP_JS_PATH))});
+
+    // buildQualityCardsData
+    const cards = app.buildQualityCardsData({{
+      available: true,
+      latest: {{
+        icmp_router: {{ ok: true, latency_ms: 1.2, loss_pct: 0.0, jitter_ms: 0.3, target: '192.168.0.1' }},
+        icmp_v4: {{ ok: true, latency_ms: 11.5, loss_pct: 25.0, jitter_ms: 2.1, target: '1.1.1.1' }},
+        icmp_v6: null,
+        dns_router: {{ ok: true, latency_ms: 3.4, target: '192.168.0.1' }},
+        dns_ext: {{ ok: false, error: 'timeout', target: '1.1.1.1' }},
+        http: {{ ok: true, latency_ms: 45.0, status_code: 204, target: 'Google 204' }},
+      }},
+      wan_ip: {{
+        v4: {{ ip_address: '203.0.113.10' }},
+        v6: {{ ip_address: '2001:db8::1' }},
+      }},
+    }});
+    assert.strictEqual(cards.length, 7);
+    assert.strictEqual(cards[0].cls, 'green');
+    assert.strictEqual(cards[1].cls, 'orange'); // partial loss -> orange
+    assert.strictEqual(cards[2].cls, 'muted');  // null -> muted
+    assert.strictEqual(cards[4].cls, 'red');    // dns_ext failed -> red
+    assert.strictEqual(cards[6].value, '203.0.113.10');
+
+    // buildPolylinePath with null gap
+    const d = app.buildPolylinePath(
+      [
+        {{ ts: 0, latency_ms: 10 }},
+        {{ ts: 50, latency_ms: null }},
+        {{ ts: 100, latency_ms: 20 }},
+      ],
+      'latency_ms', 0, 100, 0, 20, 200, 100,
+      {{ top: 10, right: 10, bottom: 10, left: 10 }}
+    );
+    assert.ok(d.startsWith('M10.0,'));
+    assert.ok(d.includes(' M190.0,'));
+
+    // Minimal fake DOM to verify renderIncidents & renderWanIpHistory use textContent (no innerHTML XSS)
+    function makeEl(tag) {{
+      return {{
+        tagName: tag,
+        children: [],
+        attributes: {{}},
+        className: '',
+        colSpan: 1,
+        _text: '',
+        set textContent(v) {{ this._text = String(v); }},
+        get textContent() {{ return this._text; }},
+        get firstChild() {{ return this.children[0] || null; }},
+        removeChild(c) {{ this.children = this.children.filter(x => x !== c); }},
+        appendChild(c) {{ this.children.push(c); return c; }},
+        setAttribute(k, v) {{ this.attributes[k] = v; }},
+      }};
+    }}
+    const incBody = makeEl('tbody');
+    const incCount = makeEl('span');
+    const wanBody = makeEl('tbody');
+    const wanCount = makeEl('span');
+    global.document = {{
+      getElementById: id => ({{
+        'incidents-body': incBody,
+        'incidents-count': incCount,
+        'wan-ip-body': wanBody,
+        'wan-ip-count': wanCount,
+      }}[id] || null),
+      createElement: tag => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+    }};
+
+    app.renderIncidents([{{
+      started_at_iso: '2026-06-20T00:00:00+09:00',
+      resolved_at_iso: null,
+      kind: '<script>xss</script>',
+      target: '1.1.1.1',
+      peak_value: 150.5,
+      summary: '<img src=x onerror=alert(1)>',
+    }}]);
+    assert.strictEqual(incCount.textContent, '1件');
+    assert.strictEqual(incBody.children.length, 1);
+    assert.strictEqual(incBody.children[0].children[5].textContent, '<img src=x onerror=alert(1)>');
+
+    app.renderWanIpHistory({{
+      history: [{{
+        detected_at_iso: '2026-06-20T01:00:00+09:00',
+        ip_version: 4,
+        ip_address: '203.0.113.2',
+        previous_ip: '203.0.113.1',
+        source: 'https://api.ipify.org',
+      }}],
+    }});
+    assert.strictEqual(wanCount.textContent, '1件');
+    assert.strictEqual(wanBody.children[0].children[2].textContent, '203.0.113.2');
     """
     proc = _run_node(script)
     assert proc.returncode == 0, proc.stderr

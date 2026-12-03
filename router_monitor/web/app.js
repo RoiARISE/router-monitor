@@ -137,10 +137,16 @@
   const activeErrors = new Map();
 
   const fetchCache = {
-    summary: { url: '', etag: '', body: '' },
-    events:  { url: '', etag: '', body: '' },
-    reboots: { url: '', etag: '', body: '' },
+    summary:         { url: '', etag: '', body: '' },
+    events:          { url: '', etag: '', body: '' },
+    reboots:         { url: '', etag: '', body: '' },
+    qualityOverview: { url: '', etag: '', body: '' },
+    incidents:       { url: '', etag: '', body: '' },
+    wanIp:           { url: '', etag: '', body: '' },
   };
+  const VALID_RANGES = new Set(['1h', '6h', '24h', '7d', '30d']);
+  let selectedChartRange = '24h';
+  let chartsReqSeq = 0;
   let lastCardsHtml = '';
   let lastEventsBodyHtml = '';
   let lastRebootsBodyHtml = '';
@@ -683,6 +689,496 @@
     return true;
   }
 
+  // ── 品質監視・グラフ・インシデント・WAN IP ──────────────────
+  const PROBE_BAR_LABELS = [
+    ['icmp_router', 'ルーター ICMP'],
+    ['icmp_v4', '外部 IPv4'],
+    ['icmp_v6', '外部 IPv6'],
+    ['dns_router', 'ルーター DNS'],
+    ['dns_ext', '外部 DNS'],
+    ['http', 'HTTP/HTTPS'],
+  ];
+
+  function fmtPct(val) {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return '-';
+    return `${val.toFixed(1)}%`;
+  }
+
+  function clearChildren(el) {
+    while (el.firstChild) el.removeChild(el.firstChild);
+  }
+
+  function buildQualityCardsData(overview) {
+    const latest = (overview && overview.latest && typeof overview.latest === 'object') ? overview.latest : {};
+    const wan = (overview && overview.wan_ip && typeof overview.wan_ip === 'object') ? overview.wan_ip : {};
+
+    function icmpCard(label, sample) {
+      if (!sample) {
+        return { label, value: 'データなし', valueText: true, sub: '未計測', cls: 'muted' };
+      }
+      const ok = Boolean(sample.ok);
+      const loss = typeof sample.loss_pct === 'number' ? sample.loss_pct : null;
+      const jit = typeof sample.jitter_ms === 'number' ? sample.jitter_ms : null;
+      const cls = !ok ? 'red' : (loss !== null && loss > 0 ? 'orange' : 'green');
+      const val = ok ? fmtRtt(sample.latency_ms) : '不通';
+      const subParts = [];
+      if (loss !== null) subParts.push(`ロス ${fmtPct(loss)}`);
+      if (jit !== null) subParts.push(`ジッター ${fmtRtt(jit)}`);
+      return {
+        label,
+        value: val,
+        valueText: !ok || val === '-',
+        sub: subParts.length ? subParts.join(' / ') : (sample.target || '-'),
+        cls,
+      };
+    }
+
+    function svcCard(label, sample) {
+      if (!sample) {
+        return { label, value: 'データなし', valueText: true, sub: '未計測', cls: 'muted' };
+      }
+      const ok = Boolean(sample.ok);
+      const val = ok ? fmtRtt(sample.latency_ms) : '異常';
+      const sub = sample.status_code
+        ? `HTTP ${sample.status_code} (${sample.target || '-'})`
+        : (sample.error ? String(sample.error) : (sample.target || '-'));
+      return {
+        label,
+        value: val,
+        valueText: !ok || val === '-',
+        sub,
+        cls: ok ? 'green' : 'red',
+      };
+    }
+
+    const v4Ip = wan.v4 && wan.v4.ip_address ? wan.v4.ip_address : null;
+    const v6Ip = wan.v6 && wan.v6.ip_address ? wan.v6.ip_address : null;
+    const wanVal = v4Ip || v6Ip || '未取得';
+    const wanSub = (v4Ip && v6Ip)
+      ? `IPv6: ${v6Ip}`
+      : (v4Ip ? 'IPv4 グローバル' : (v6Ip ? 'IPv6 グローバル' : 'WAN IP 履歴なし'));
+
+    return [
+      icmpCard('ルーター LAN', latest.icmp_router),
+      icmpCard('外部 IPv4', latest.icmp_v4),
+      icmpCard('外部 IPv6', latest.icmp_v6),
+      svcCard('ルーター DNS', latest.dns_router),
+      svcCard('外部 DNS', latest.dns_ext),
+      svcCard('HTTP 到達性', latest.http),
+      {
+        label: 'WAN グローバル IP',
+        value: wanVal,
+        valueText: true,
+        sub: wanSub,
+        cls: (v4Ip || v6Ip) ? 'accent' : 'muted',
+      },
+    ];
+  }
+
+  function renderQualityOverview(overview) {
+    const emptyEl = document.getElementById('quality-empty');
+    const cardsEl = document.getElementById('quality-cards');
+    const barsEl = document.getElementById('quality-bars');
+    const pillEl = document.getElementById('quality-status-pill');
+    if (!cardsEl || !barsEl) return;
+
+    const available = Boolean(overview && overview.available);
+    if (pillEl) {
+      const openCount = (overview && Array.isArray(overview.open_incidents)) ? overview.open_incidents.length : 0;
+      pillEl.textContent = !available
+        ? 'データなし'
+        : (openCount > 0 ? `異常 ${openCount}件` : 'すべて正常');
+    }
+
+    if (!available) {
+      if (emptyEl) emptyEl.classList.remove('hidden');
+      cardsEl.classList.add('hidden');
+      barsEl.classList.add('hidden');
+      clearChildren(cardsEl);
+      clearChildren(barsEl);
+      return;
+    }
+
+    if (emptyEl) emptyEl.classList.add('hidden');
+    cardsEl.classList.remove('hidden');
+    barsEl.classList.remove('hidden');
+
+    clearChildren(cardsEl);
+    for (const c of buildQualityCardsData(overview)) {
+      const card = document.createElement('div');
+      card.className = 'card';
+
+      const lbl = document.createElement('div');
+      lbl.className = 'card-label';
+      lbl.textContent = c.label;
+
+      const val = document.createElement('div');
+      val.className = `card-value ${c.valueText ? 'card-value-text ' : ''}${c.cls}`;
+      val.textContent = String(c.value);
+
+      const sub = document.createElement('div');
+      sub.className = 'card-sub';
+      sub.textContent = String(c.sub);
+
+      card.appendChild(lbl);
+      card.appendChild(val);
+      card.appendChild(sub);
+      cardsEl.appendChild(card);
+    }
+
+    clearChildren(barsEl);
+    const seriesMap = (overview.status_bars_24h && overview.status_bars_24h.series) || {};
+    for (const [key, label] of PROBE_BAR_LABELS) {
+      const slots = Array.isArray(seriesMap[key]) ? seriesMap[key] : [];
+      if (!slots.length) continue;
+
+      const row = document.createElement('div');
+      row.className = 'qbar-row';
+
+      const lbl = document.createElement('div');
+      lbl.className = 'qbar-label';
+      lbl.textContent = label;
+
+      const track = document.createElement('div');
+      track.className = 'qbar-track';
+      for (const s of slots) {
+        const slot = document.createElement('div');
+        const st = (s && typeof s.status === 'string') ? s.status : 'none';
+        const safeSt = (st === 'ok' || st === 'warn' || st === 'down') ? st : 'none';
+        slot.className = `qbar-slot status-${safeSt}`;
+        const tLabel = s && s.slot_start_iso ? fmtTs(s.slot_start_iso) : '--';
+        const latLabel = s && typeof s.avg_latency_ms === 'number' ? fmtRtt(s.avg_latency_ms) : '-';
+        const lossLabel = s && typeof s.avg_loss_pct === 'number' ? fmtPct(s.avg_loss_pct) : '-';
+        const cnt = s && typeof s.samples === 'number' ? s.samples : 0;
+        slot.title = `${label} | ${tLabel} | 件数:${cnt} | 平均:${latLabel} | ロス:${lossLabel}`;
+        track.appendChild(slot);
+      }
+
+      row.appendChild(lbl);
+      row.appendChild(track);
+      barsEl.appendChild(row);
+    }
+  }
+
+  function buildPolylinePath(points, valueKey, xMin, xMax, yMin, yMax, width, height, pad) {
+    if (!Array.isArray(points) || !points.length) return '';
+    const innerW = Math.max(1, width - pad.left - pad.right);
+    const innerH = Math.max(1, height - pad.top - pad.bottom);
+    const xSpan = Math.max(1, xMax - xMin);
+    const ySpan = Math.max(1e-6, yMax - yMin);
+
+    let d = '';
+    let drawing = false;
+    for (const p of points) {
+      const ts = p && typeof p.ts === 'number' ? p.ts : null;
+      const val = p && typeof p[valueKey] === 'number' && Number.isFinite(p[valueKey]) ? p[valueKey] : null;
+      if (ts === null || val === null) {
+        drawing = false;
+        continue;
+      }
+      const x = pad.left + ((ts - xMin) / xSpan) * innerW;
+      const clampedVal = Math.max(yMin, Math.min(yMax, val));
+      const y = pad.top + innerH - ((clampedVal - yMin) / ySpan) * innerH;
+      const cmd = drawing ? 'L' : 'M';
+      d += `${cmd}${x.toFixed(1)},${y.toFixed(1)} `;
+      drawing = true;
+    }
+    return d.trim();
+  }
+
+  function renderSvgChart(container, seriesList, options = {}) {
+    if (!container) return;
+    clearChildren(container);
+
+    const width = 600;
+    const height = 180;
+    const pad = { top: 12, right: 12, bottom: 22, left: 42 };
+    const valueKey = options.valueKey || 'latency_ms';
+    const reboots = Array.isArray(options.reboots) ? options.reboots : [];
+
+    const allTs = [];
+    const allVals = [];
+    for (const s of seriesList) {
+      for (const p of (s.points || [])) {
+        if (p && typeof p.ts === 'number') allTs.push(p.ts);
+        if (p && typeof p[valueKey] === 'number' && Number.isFinite(p[valueKey])) {
+          allVals.push(p[valueKey]);
+        }
+      }
+    }
+
+    if (!allTs.length || !allVals.length) {
+      const empty = document.createElement('div');
+      empty.className = 'chart-empty';
+      empty.textContent = 'データなし';
+      container.appendChild(empty);
+      return;
+    }
+
+    let xMin = Math.min(...allTs);
+    let xMax = Math.max(...allTs);
+    if (xMax <= xMin) xMax = xMin + 60;
+
+    const yMin = typeof options.yMin === 'number' ? options.yMin : 0;
+    let yMax = typeof options.yMax === 'number' ? options.yMax : Math.max(...allVals) * 1.15;
+    if (yMax <= yMin) yMax = yMin + 10;
+
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.setAttribute('class', 'chart-svg');
+
+    const innerW = width - pad.left - pad.right;
+    const innerH = height - pad.top - pad.bottom;
+
+    for (const frac of [0, 0.5, 1]) {
+      const y = pad.top + innerH * (1 - frac);
+      const line = document.createElementNS(svgNS, 'line');
+      line.setAttribute('x1', String(pad.left));
+      line.setAttribute('y1', y.toFixed(1));
+      line.setAttribute('x2', String(width - pad.right));
+      line.setAttribute('y2', y.toFixed(1));
+      line.setAttribute('class', 'chart-grid-line');
+      svg.appendChild(line);
+
+      const lbl = document.createElementNS(svgNS, 'text');
+      lbl.setAttribute('x', String(pad.left - 6));
+      lbl.setAttribute('y', (y + 3).toFixed(1));
+      lbl.setAttribute('text-anchor', 'end');
+      lbl.setAttribute('class', 'chart-axis-text');
+      const v = yMin + (yMax - yMin) * frac;
+      lbl.textContent = v >= 100 ? String(Math.round(v)) : v.toFixed(1);
+      svg.appendChild(lbl);
+    }
+
+    for (const rb of reboots) {
+      if (!rb || typeof rb.ts !== 'number') continue;
+      if (rb.ts < xMin || rb.ts > xMax) continue;
+      const rx = pad.left + ((rb.ts - xMin) / (xMax - xMin)) * innerW;
+      const rline = document.createElementNS(svgNS, 'line');
+      rline.setAttribute('x1', rx.toFixed(1));
+      rline.setAttribute('y1', String(pad.top));
+      rline.setAttribute('x2', rx.toFixed(1));
+      rline.setAttribute('y2', String(height - pad.bottom));
+      rline.setAttribute('class', 'chart-reboot-line');
+      svg.appendChild(rline);
+    }
+
+    for (const s of seriesList) {
+      const d = buildPolylinePath(s.points || [], valueKey, xMin, xMax, yMin, yMax, width, height, pad);
+      if (!d) continue;
+      const path = document.createElementNS(svgNS, 'path');
+      path.setAttribute('d', d);
+      path.setAttribute('class', `chart-line ${s.cssClass || ''}`);
+      svg.appendChild(path);
+    }
+
+    container.appendChild(svg);
+  }
+
+  function renderIncidents(incidents) {
+    const body = document.getElementById('incidents-body');
+    const countEl = document.getElementById('incidents-count');
+    if (!body) return;
+    const list = Array.isArray(incidents) ? incidents : [];
+    if (countEl) countEl.textContent = `${list.length}件`;
+
+    clearChildren(body);
+    if (!list.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.className = 'empty';
+      td.textContent = 'データなし';
+      tr.appendChild(td);
+      body.appendChild(tr);
+      return;
+    }
+
+    for (const inc of list) {
+      const tr = document.createElement('tr');
+
+      const tdStart = document.createElement('td');
+      tdStart.className = 'ts-cell';
+      tdStart.textContent = fmtTs(inc.started_at_iso);
+
+      const tdEnd = document.createElement('td');
+      tdEnd.className = 'ts-cell';
+      tdEnd.textContent = inc.resolved_at_iso ? fmtTs(inc.resolved_at_iso) : '継続中';
+
+      const tdKind = document.createElement('td');
+      const badge = document.createElement('span');
+      badge.className = `badge ${inc.resolved_at_iso ? 'badge-gray' : 'badge-orange'}`;
+      badge.textContent = String(inc.kind || '-');
+      tdKind.appendChild(badge);
+
+      const tdTarget = document.createElement('td');
+      tdTarget.textContent = String(inc.target || '-');
+
+      const tdPeak = document.createElement('td');
+      tdPeak.textContent = (typeof inc.peak_value === 'number' && Number.isFinite(inc.peak_value))
+        ? inc.peak_value.toFixed(1)
+        : '-';
+
+      const tdSummary = document.createElement('td');
+      tdSummary.textContent = String(inc.summary || '-');
+
+      tr.appendChild(tdStart);
+      tr.appendChild(tdEnd);
+      tr.appendChild(tdKind);
+      tr.appendChild(tdTarget);
+      tr.appendChild(tdPeak);
+      tr.appendChild(tdSummary);
+      body.appendChild(tr);
+    }
+  }
+
+  function renderWanIpHistory(data) {
+    const body = document.getElementById('wan-ip-body');
+    const countEl = document.getElementById('wan-ip-count');
+    if (!body) return;
+    const list = (data && Array.isArray(data.history)) ? data.history : [];
+    if (countEl) countEl.textContent = `${list.length}件`;
+
+    clearChildren(body);
+    if (!list.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.className = 'empty';
+      td.textContent = 'データなし';
+      tr.appendChild(td);
+      body.appendChild(tr);
+      return;
+    }
+
+    for (const row of list) {
+      const tr = document.createElement('tr');
+
+      const tdTs = document.createElement('td');
+      tdTs.className = 'ts-cell';
+      tdTs.textContent = fmtTs(row.detected_at_iso);
+
+      const tdVer = document.createElement('td');
+      const badge = document.createElement('span');
+      badge.className = 'badge badge-blue';
+      badge.textContent = `IPv${row.ip_version ?? '?'}`;
+      tdVer.appendChild(badge);
+
+      const tdIp = document.createElement('td');
+      tdIp.textContent = String(row.ip_address || '-');
+
+      const tdPrev = document.createElement('td');
+      tdPrev.textContent = row.previous_ip ? String(row.previous_ip) : '(初回)';
+
+      const tdSrc = document.createElement('td');
+      tdSrc.textContent = row.source ? String(row.source) : '-';
+
+      tr.appendChild(tdTs);
+      tr.appendChild(tdVer);
+      tr.appendChild(tdIp);
+      tr.appendChild(tdPrev);
+      tr.appendChild(tdSrc);
+      body.appendChild(tr);
+    }
+  }
+
+  async function loadQualityOverview() {
+    try {
+      const res = await fetchJsonWithEtag(fetchCache.qualityOverview, '/api/quality/overview');
+      if (res.notModified) return;
+      renderQualityOverview(res.data);
+    } catch {
+      // 品質エンドポイント未対応または一時失敗時は静かにフォールバック
+    }
+  }
+
+  async function loadQualityCharts() {
+    const reqId = ++chartsReqSeq;
+    const rttEl = document.getElementById('chart-rtt');
+    const lossEl = document.getElementById('chart-loss');
+    const dnsHttpEl = document.getElementById('chart-dns-http');
+    if (!rttEl && !lossEl && !dnsHttpEl) return;
+
+    const probes = ['icmp_router', 'icmp_v4', 'icmp_v6', 'dns_router', 'dns_ext', 'http'];
+    const fetched = await Promise.all(
+      probes.map(async p => {
+        try {
+          const resp = await fetch(
+            `/api/quality/timeseries?probe=${encodeURIComponent(p)}&range=${encodeURIComponent(selectedChartRange)}`,
+            { headers: { Accept: 'application/json' } }
+          );
+          if (!resp.ok) return { probe: p, points: [], reboots: [] };
+          const data = await resp.json();
+          return data || { probe: p, points: [], reboots: [] };
+        } catch {
+          return { probe: p, points: [], reboots: [] };
+        }
+      })
+    );
+    if (reqId !== chartsReqSeq) return;
+
+    const byProbe = Object.fromEntries(fetched.map(d => [d.probe, d]));
+    const reboots = (byProbe.icmp_v4 && byProbe.icmp_v4.reboots) || (byProbe.icmp_router && byProbe.icmp_router.reboots) || [];
+
+    renderSvgChart(
+      rttEl,
+      [
+        { cssClass: 'series-router', points: (byProbe.icmp_router && byProbe.icmp_router.points) || [] },
+        { cssClass: 'series-v4', points: (byProbe.icmp_v4 && byProbe.icmp_v4.points) || [] },
+        { cssClass: 'series-v6', points: (byProbe.icmp_v6 && byProbe.icmp_v6.points) || [] },
+      ],
+      { valueKey: 'latency_ms', yMin: 0, reboots }
+    );
+    renderSvgChart(
+      lossEl,
+      [
+        { cssClass: 'series-router', points: (byProbe.icmp_router && byProbe.icmp_router.points) || [] },
+        { cssClass: 'series-v4', points: (byProbe.icmp_v4 && byProbe.icmp_v4.points) || [] },
+        { cssClass: 'series-v6', points: (byProbe.icmp_v6 && byProbe.icmp_v6.points) || [] },
+      ],
+      { valueKey: 'loss_pct', yMin: 0, yMax: 100 }
+    );
+    renderSvgChart(
+      dnsHttpEl,
+      [
+        { cssClass: 'series-dns-router', points: (byProbe.dns_router && byProbe.dns_router.points) || [] },
+        { cssClass: 'series-dns-ext', points: (byProbe.dns_ext && byProbe.dns_ext.points) || [] },
+        { cssClass: 'series-http', points: (byProbe.http && byProbe.http.points) || [] },
+      ],
+      { valueKey: 'latency_ms', yMin: 0 }
+    );
+  }
+
+  async function loadIncidents() {
+    try {
+      const res = await fetchJsonWithEtag(fetchCache.incidents, '/api/incidents?limit=50');
+      if (res.notModified) return;
+      renderIncidents(res.data);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function loadWanIp() {
+    try {
+      const res = await fetchJsonWithEtag(fetchCache.wanIp, '/api/wan-ip?limit=20');
+      if (res.notModified) return;
+      renderWanIpHistory(res.data);
+    } catch {
+      // ignore
+    }
+  }
+
+  function setChartRange(range) {
+    if (!VALID_RANGES.has(range)) return;
+    selectedChartRange = range;
+    document.querySelectorAll('.seg-btn[data-range]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.range === range);
+    });
+    loadQualityCharts();
+  }
+
   function setEventMode(mode) {
     if (!VALID_MODES.has(mode) || mode === eventMode) return;
     eventMode = mode;
@@ -769,7 +1265,14 @@
     isRefreshing = true;
     clearInterval(countdownTimer);
     try {
-      const [summary] = await Promise.all([loadSummary(), loadEvents()]);
+      const [summary] = await Promise.all([
+        loadSummary(),
+        loadEvents(),
+        loadQualityOverview(),
+        loadQualityCharts(),
+        loadIncidents(),
+        loadWanIp(),
+      ]);
       const nextRebootTotal = (summary && summary.reboot && typeof summary.reboot.total === 'number')
         ? summary.reboot.total
         : null;
@@ -827,6 +1330,10 @@
 
     document.querySelectorAll('.seg-btn[data-mode]').forEach(btn => {
       btn.addEventListener('click', () => setEventMode(btn.dataset.mode));
+    });
+
+    document.querySelectorAll('.seg-btn[data-range]').forEach(btn => {
+      btn.addEventListener('click', () => setChartRange(btn.dataset.range));
     });
 
     const typeSel = document.getElementById('events-type');
@@ -887,6 +1394,12 @@
       computeMonitorPill,
       computeStabilityCard,
       computeErrorAndIndicatorState,
+      buildQualityCardsData,
+      buildPolylinePath,
+      renderQualityOverview,
+      renderSvgChart,
+      renderIncidents,
+      renderWanIpHistory,
       setEndpointError,
       getIndicatorState: () => computeErrorAndIndicatorState(),
       setLastMonitorPill: pill => { lastMonitorPill = pill; },
