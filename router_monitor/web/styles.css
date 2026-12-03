@@ -412,7 +412,7 @@ tbody tr:hover td { background:rgba(255,255,255,.025); }
 .swatch-reboot     { background:none; border-top:2px dashed #f87171; height:0; }
 
 .chart-svg-host { width:100%; min-height:170px; margin-top:auto; }
-.chart-svg { width:100%; height:auto; display:block; }
+.chart-svg { width:100%; height:auto; display:block; touch-action:pan-y; }
 .chart-grid-line { stroke:rgba(255,255,255,.07); stroke-width:1; }
 .chart-vgrid-line { stroke:rgba(255,255,255,.04); stroke-width:1; }
 .chart-axis-text { fill:#94a3b8; font-size:10px; font-family:inherit; }
@@ -423,6 +423,25 @@ tbody tr:hover td { background:rgba(255,255,255,.025); }
 .series-dns-router { stroke:#fbbf24; }
 .series-dns-ext    { stroke:#60a5fa; }
 .series-http       { stroke:#34d399; }
+.chart-hover-line { stroke:rgba(148,163,184,.55); stroke-width:1; stroke-dasharray:3 2; pointer-events:none; }
+.chart-hover-dot { stroke:var(--surface); stroke-width:1.5; pointer-events:none; }
+.dot-router     { fill:#34d399; }
+.dot-v4         { fill:#60a5fa; }
+.dot-v6         { fill:#a78bfa; }
+.dot-dns-router { fill:#fbbf24; }
+.dot-dns-ext    { fill:#60a5fa; }
+.dot-http       { fill:#34d399; }
+.chart-hit-area { fill:transparent; cursor:crosshair; }
+.chart-readout {
+  margin-top:6px;
+  min-height:18px;
+  font-size:11px;
+  line-height:1.4;
+  color:var(--muted);
+  font-variant-numeric:tabular-nums;
+  overflow-wrap:anywhere;
+}
+.chart-readout.active { color:var(--text); }
 .chart-reboot-line { stroke:#f87171; stroke-width:1.4; stroke-dasharray:4 3; opacity:.85; }
 .chart-empty {
   padding:48px 12px;
@@ -432,6 +451,11 @@ tbody tr:hover td { background:rgba(255,255,255,.025); }
 }
 
 .tbl-wrap-incidents, .tbl-wrap-wan { max-height:320px; }
+.mono-v4 {
+  font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size:12px;
+  white-space:nowrap;
+}
 .mono-wrap {
   font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size:12px;
@@ -452,6 +476,7 @@ tbody tr:hover td { background:rgba(255,255,255,.025); }
 
   main { padding:14px 12px 36px; }
   .cards { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px; margin-bottom:20px; }
+  #cards .card:last-child:nth-child(odd) { grid-column:1 / -1; }
   .quality-cards { grid-template-columns:repeat(2, minmax(0, 1fr)); }
   .card-wan { grid-column:1 / -1; }
   .card { padding:13px; border-radius:12px; }
@@ -516,6 +541,63 @@ tbody tr:hover td { background:rgba(255,255,255,.025); }
   #events-table td:nth-child(2) { max-width:100%; }
   #events-table td:nth-child(3) { flex-basis:100%; width:100% !important; margin-top:2px; }
   #events-table .badge { max-width:210px; }
+
+  #incidents-table thead,
+  #wan-ip-table thead { display:none; }
+  #incidents-table,
+  #incidents-table tbody,
+  #incidents-table tr,
+  #wan-ip-table,
+  #wan-ip-table tbody,
+  #wan-ip-table tr { display:block; width:100%; }
+  #incidents-table tr,
+  #wan-ip-table tr {
+    display:grid;
+    grid-template-columns:minmax(0, 1fr) auto;
+    gap:5px 10px;
+    padding:10px 12px;
+    border-bottom:1px solid rgba(255,255,255,.06);
+  }
+  #incidents-table tr:last-child,
+  #wan-ip-table tr:last-child { border-bottom:none; }
+  #incidents-table td,
+  #wan-ip-table td {
+    display:flex;
+    align-items:baseline;
+    gap:6px;
+    padding:0;
+    border-bottom:none;
+    font-size:12px;
+    min-width:0;
+  }
+  #incidents-table td.empty,
+  #wan-ip-table td.empty {
+    grid-column:1 / -1;
+    justify-content:center;
+    padding:18px 0;
+  }
+  #incidents-table td[data-label]::before,
+  #wan-ip-table td[data-label]::before {
+    content:attr(data-label);
+    font-size:10px;
+    color:var(--muted);
+    font-weight:600;
+    flex-shrink:0;
+  }
+  #incidents-table td:nth-child(1),
+  #incidents-table td:nth-child(2),
+  #incidents-table td:nth-child(4),
+  #incidents-table td:nth-child(6) { grid-column:1 / -1; }
+  #incidents-table td:nth-child(3) { grid-column:1 / 2; }
+  #incidents-table td:nth-child(5) { grid-column:2 / 3; justify-content:flex-end; }
+  #incidents-table td:nth-child(6) { overflow-wrap:anywhere; word-break:break-word; }
+
+  #wan-ip-table td:nth-child(1) { grid-column:1 / 2; font-size:11px; }
+  #wan-ip-table td:nth-child(2) { grid-column:2 / 3; justify-content:flex-end; }
+  #wan-ip-table td:nth-child(3),
+  #wan-ip-table td:nth-child(4),
+  #wan-ip-table td:nth-child(5) { grid-column:1 / -1; }
+  #wan-ip-table td:nth-child(5) { color:var(--muted); font-size:11px; overflow-wrap:anywhere; }
 
   .qbar-row { grid-template-columns:1fr; gap:4px; }
   .qbar-axis-row { grid-template-columns:1fr; gap:0; }

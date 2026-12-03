@@ -734,10 +734,33 @@
     const d = new Date(tsSec * 1000);
     if (Number.isNaN(d.getTime())) return '';
     const pad2 = n => String(n).padStart(2, '0');
-    if (spanSec > 36 * 3600) {
+    if (spanSec > 5 * 86400) {
       return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`;
     }
+    if (spanSec > 36 * 3600) {
+      return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    }
     return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function findNearestPoint(points, valueKey, targetTs, maxGapSec) {
+    if (!Array.isArray(points) || !points.length) return null;
+    let best = null;
+    let bestDist = Infinity;
+    for (const p of points) {
+      if (!p || typeof p.ts !== 'number') continue;
+      const val = p[valueKey];
+      if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+      const dist = Math.abs(p.ts - targetTs);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = p;
+      }
+    }
+    if (best && typeof maxGapSec === 'number' && bestDist > maxGapSec) {
+      return null;
+    }
+    return best;
   }
 
   function fmtPct(val) {
@@ -1047,7 +1070,11 @@
       svg.appendChild(lbl);
     }
 
-    for (const frac of [0, 0.25, 0.5, 0.75, 1]) {
+    const tickFracs = (xSpan > 36 * 3600 && xSpan <= 5 * 86400)
+      ? [0, 0.5, 1]
+      : [0, 0.25, 0.5, 0.75, 1];
+    let prevTickText = '';
+    for (const frac of tickFracs) {
       const x = pad.left + innerW * frac;
       if (frac > 0 && frac < 1) {
         const vline = document.createElementNS(svgNS, 'line');
@@ -1058,12 +1085,15 @@
         vline.setAttribute('class', 'chart-vgrid-line');
         svg.appendChild(vline);
       }
+      const tickText = fmtAxisTime(xMin + xSpan * frac, xSpan);
+      if (!tickText || tickText === prevTickText) continue;
+      prevTickText = tickText;
       const tLbl = document.createElementNS(svgNS, 'text');
       tLbl.setAttribute('x', x.toFixed(1));
       tLbl.setAttribute('y', String(height - 8));
       tLbl.setAttribute('text-anchor', frac === 0 ? 'start' : (frac === 1 ? 'end' : 'middle'));
       tLbl.setAttribute('class', 'chart-axis-text');
-      tLbl.textContent = fmtAxisTime(xMin + xSpan * frac, xSpan);
+      tLbl.textContent = tickText;
       svg.appendChild(tLbl);
     }
 
@@ -1093,7 +1123,116 @@
       svg.appendChild(path);
     }
 
+    const hoverLine = document.createElementNS(svgNS, 'line');
+    hoverLine.setAttribute('x1', String(pad.left));
+    hoverLine.setAttribute('y1', String(pad.top));
+    hoverLine.setAttribute('x2', String(pad.left));
+    hoverLine.setAttribute('y2', String(height - pad.bottom));
+    hoverLine.setAttribute('class', 'chart-hover-line hidden');
+    svg.appendChild(hoverLine);
+
+    const hoverDots = seriesList.map(s => {
+      const dot = document.createElementNS(svgNS, 'circle');
+      dot.setAttribute('r', '3.2');
+      dot.setAttribute('cx', String(pad.left));
+      dot.setAttribute('cy', String(pad.top));
+      dot.setAttribute('class', `chart-hover-dot ${s.dotClass || ''} hidden`);
+      svg.appendChild(dot);
+      return dot;
+    });
+
+    const hitArea = document.createElementNS(svgNS, 'rect');
+    hitArea.setAttribute('x', String(pad.left));
+    hitArea.setAttribute('y', String(pad.top));
+    hitArea.setAttribute('width', String(innerW));
+    hitArea.setAttribute('height', String(innerH));
+    hitArea.setAttribute('class', 'chart-hit-area');
+    svg.appendChild(hitArea);
+
+    const readout = document.createElement('div');
+    readout.className = 'chart-readout';
+    const defaultReadoutText = 'グラフ上にカーソルを合わせると詳細数値を表示';
+    readout.textContent = defaultReadoutText;
+
+    const unit = options.unit || '';
+    const maxGapSec = Math.max(120, xSpan * 0.12);
+    const ySpan = Math.max(1e-6, yMax - yMin);
+
+    function clearHover() {
+      hoverLine.setAttribute('class', 'chart-hover-line hidden');
+      hoverDots.forEach((dot, idx) => {
+        dot.setAttribute('class', `chart-hover-dot ${seriesList[idx].dotClass || ''} hidden`);
+      });
+      readout.className = 'chart-readout';
+      readout.textContent = defaultReadoutText;
+    }
+
+    function updateHoverFromClientX(clientX) {
+      if (typeof svg.getBoundingClientRect !== 'function') return;
+      const rect = svg.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      const svgX = ((clientX - rect.left) / rect.width) * width;
+      const clampedX = Math.max(pad.left, Math.min(width - pad.right, svgX));
+      const frac = (clampedX - pad.left) / innerW;
+      const targetTs = xMin + frac * xSpan;
+
+      const matches = seriesList.map(s => findNearestPoint(s.points || [], valueKey, targetTs, maxGapSec));
+      const matchedPts = matches.filter(Boolean);
+      if (!matchedPts.length) {
+        clearHover();
+        return;
+      }
+
+      let anchorTs = targetTs;
+      let minDist = Infinity;
+      for (const p of matchedPts) {
+        const dist = Math.abs(p.ts - targetTs);
+        if (dist < minDist) {
+          minDist = dist;
+          anchorTs = p.ts;
+        }
+      }
+      const lineX = pad.left + ((anchorTs - xMin) / xSpan) * innerW;
+      hoverLine.setAttribute('x1', lineX.toFixed(1));
+      hoverLine.setAttribute('x2', lineX.toFixed(1));
+      hoverLine.setAttribute('class', 'chart-hover-line');
+
+      const parts = [];
+      matches.forEach((pt, idx) => {
+        const s = seriesList[idx];
+        const dot = hoverDots[idx];
+        if (!pt) {
+          dot.setAttribute('class', `chart-hover-dot ${s.dotClass || ''} hidden`);
+          return;
+        }
+        const val = pt[valueKey];
+        const px = pad.left + ((pt.ts - xMin) / xSpan) * innerW;
+        const clampedVal = Math.max(yMin, Math.min(yMax, val));
+        const py = pad.top + innerH - ((clampedVal - yMin) / ySpan) * innerH;
+        dot.setAttribute('cx', px.toFixed(1));
+        dot.setAttribute('cy', py.toFixed(1));
+        dot.setAttribute('class', `chart-hover-dot ${s.dotClass || ''}`);
+        const lbl = s.label || `系列${idx + 1}`;
+        parts.push(`${lbl}: ${val.toFixed(1)}${unit}`);
+      });
+
+      const tsLabel = fmtAxisTime(anchorTs, Math.max(xSpan, 37 * 3600));
+      readout.className = 'chart-readout active';
+      readout.textContent = `${tsLabel}  |  ${parts.join('  /  ')}`;
+    }
+
+    if (typeof hitArea.addEventListener === 'function') {
+      hitArea.addEventListener('pointermove', ev => {
+        if (typeof ev.clientX === 'number') updateHoverFromClientX(ev.clientX);
+      });
+      hitArea.addEventListener('pointerdown', ev => {
+        if (typeof ev.clientX === 'number') updateHoverFromClientX(ev.clientX);
+      });
+      hitArea.addEventListener('pointerleave', clearHover);
+    }
+
     container.appendChild(svg);
+    container.appendChild(readout);
   }
 
   function renderIncidents(incidents) {
@@ -1120,13 +1259,16 @@
 
       const tdStart = document.createElement('td');
       tdStart.className = 'ts-cell';
+      tdStart.setAttribute('data-label', '発生');
       tdStart.textContent = fmtTs(inc.started_at_iso);
 
       const tdEnd = document.createElement('td');
       tdEnd.className = 'ts-cell';
+      tdEnd.setAttribute('data-label', '復旧');
       tdEnd.textContent = inc.resolved_at_iso ? fmtTs(inc.resolved_at_iso) : '継続中';
 
       const tdKind = document.createElement('td');
+      tdKind.setAttribute('data-label', '種別');
       const badge = document.createElement('span');
       const openBadgeCls = inc.severity === 'critical' ? 'badge-red' : 'badge-orange';
       badge.className = `badge ${inc.resolved_at_iso ? 'badge-gray' : openBadgeCls}`;
@@ -1136,13 +1278,16 @@
       tdKind.appendChild(badge);
 
       const tdTarget = document.createElement('td');
+      tdTarget.setAttribute('data-label', '対象');
       tdTarget.textContent = String(inc.target || '-');
 
       const tdPeak = document.createElement('td');
       tdPeak.className = 'ts-cell';
+      tdPeak.setAttribute('data-label', '最大値');
       tdPeak.textContent = fmtIncidentPeak(inc.kind, inc.peak_value);
 
       const tdSummary = document.createElement('td');
+      tdSummary.setAttribute('data-label', '概要');
       tdSummary.textContent = String(inc.summary || '-');
 
       tr.appendChild(tdStart);
@@ -1179,23 +1324,29 @@
 
       const tdTs = document.createElement('td');
       tdTs.className = 'ts-cell';
+      tdTs.setAttribute('data-label', '検知');
       tdTs.textContent = fmtTs(row.detected_at_iso);
 
       const tdVer = document.createElement('td');
+      tdVer.setAttribute('data-label', '種別');
       const badge = document.createElement('span');
       badge.className = 'badge badge-blue';
       badge.textContent = `IPv${row.ip_version ?? '?'}`;
       tdVer.appendChild(badge);
 
+      const ipCls = row.ip_version === 4 ? 'mono-v4' : 'mono-wrap';
       const tdIp = document.createElement('td');
-      tdIp.className = 'mono-wrap';
+      tdIp.className = ipCls;
+      tdIp.setAttribute('data-label', 'IP');
       tdIp.textContent = String(row.ip_address || '-');
 
       const tdPrev = document.createElement('td');
-      tdPrev.className = 'mono-wrap';
+      tdPrev.className = ipCls;
+      tdPrev.setAttribute('data-label', '前回 IP');
       tdPrev.textContent = row.previous_ip ? String(row.previous_ip) : '(初回)';
 
       const tdSrc = document.createElement('td');
+      tdSrc.setAttribute('data-label', '取得元');
       tdSrc.textContent = row.source ? String(row.source) : '-';
 
       tr.appendChild(tdTs);
@@ -1248,29 +1399,29 @@
     renderSvgChart(
       rttEl,
       [
-        { cssClass: 'series-router', points: (byProbe.icmp_router && byProbe.icmp_router.points) || [] },
-        { cssClass: 'series-v4', points: (byProbe.icmp_v4 && byProbe.icmp_v4.points) || [] },
-        { cssClass: 'series-v6', points: (byProbe.icmp_v6 && byProbe.icmp_v6.points) || [] },
+        { label: 'ルーター', cssClass: 'series-router', dotClass: 'dot-router', points: (byProbe.icmp_router && byProbe.icmp_router.points) || [] },
+        { label: '外部 IPv4', cssClass: 'series-v4', dotClass: 'dot-v4', points: (byProbe.icmp_v4 && byProbe.icmp_v4.points) || [] },
+        { label: '外部 IPv6', cssClass: 'series-v6', dotClass: 'dot-v6', points: (byProbe.icmp_v6 && byProbe.icmp_v6.points) || [] },
       ],
-      { valueKey: 'latency_ms', yMin: 0, reboots }
+      { valueKey: 'latency_ms', unit: 'ms', yMin: 0, reboots }
     );
     renderSvgChart(
       lossEl,
       [
-        { cssClass: 'series-router', points: (byProbe.icmp_router && byProbe.icmp_router.points) || [] },
-        { cssClass: 'series-v4', points: (byProbe.icmp_v4 && byProbe.icmp_v4.points) || [] },
-        { cssClass: 'series-v6', points: (byProbe.icmp_v6 && byProbe.icmp_v6.points) || [] },
+        { label: 'ルーター', cssClass: 'series-router', dotClass: 'dot-router', points: (byProbe.icmp_router && byProbe.icmp_router.points) || [] },
+        { label: '外部 IPv4', cssClass: 'series-v4', dotClass: 'dot-v4', points: (byProbe.icmp_v4 && byProbe.icmp_v4.points) || [] },
+        { label: '外部 IPv6', cssClass: 'series-v6', dotClass: 'dot-v6', points: (byProbe.icmp_v6 && byProbe.icmp_v6.points) || [] },
       ],
-      { valueKey: 'loss_pct', yMin: 0, yMax: 100 }
+      { valueKey: 'loss_pct', unit: '%', yMin: 0, yMax: 100 }
     );
     renderSvgChart(
       dnsHttpEl,
       [
-        { cssClass: 'series-dns-router', points: (byProbe.dns_router && byProbe.dns_router.points) || [] },
-        { cssClass: 'series-dns-ext', points: (byProbe.dns_ext && byProbe.dns_ext.points) || [] },
-        { cssClass: 'series-http', points: (byProbe.http && byProbe.http.points) || [] },
+        { label: 'ルーター DNS', cssClass: 'series-dns-router', dotClass: 'dot-dns-router', points: (byProbe.dns_router && byProbe.dns_router.points) || [] },
+        { label: '外部 DNS', cssClass: 'series-dns-ext', dotClass: 'dot-dns-ext', points: (byProbe.dns_ext && byProbe.dns_ext.points) || [] },
+        { label: 'HTTP', cssClass: 'series-http', dotClass: 'dot-http', points: (byProbe.http && byProbe.http.points) || [] },
       ],
-      { valueKey: 'latency_ms', yMin: 0 }
+      { valueKey: 'latency_ms', unit: 'ms', yMin: 0 }
     );
   }
 
@@ -1520,6 +1671,9 @@
       computeErrorAndIndicatorState,
       buildQualityCardsData,
       buildPolylinePath,
+      fmtAxisTime,
+      findNearestPoint,
+      getIncidentKindLabel,
       renderQualityOverview,
       renderSvgChart,
       renderIncidents,
