@@ -15,6 +15,7 @@ data/.*.tmp
 # systemd generated & backup files created by setup.sh
 systemd/router-monitor.service
 systemd/router-monitor-dashboard.service
+systemd/router-monitor-dashboard-local.service
 systemd/*.bak
 
 # python
