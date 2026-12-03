@@ -51,6 +51,7 @@ from router_monitor.stats import (
     evaluate_stability,
     format_daily_stability_message,
     get_daily_ping_stats,
+    get_daily_quality_stats,
     get_reboot_stats,
 )
 
@@ -246,17 +247,31 @@ def cmd_date_report(
 
     ping = get_daily_ping_stats(config.logging.events_path, dt)
     reboot = get_reboot_stats(config.logging.reboots_path, dt)
+    quality_stats = None
+    storage_cfg = getattr(config, "storage", None)
+    if storage_cfg is not None and getattr(storage_cfg, "enabled", False):
+        try:
+            quality_stats = get_daily_quality_stats(storage_cfg.sqlite_path, dt)
+        except Exception:
+            quality_stats = None
 
     if as_json:
-        payload = {
+        payload: dict[str, Any] = {
             "date": date_str,
             "reboot_count": reboot["today"],
             "ping": ping,
         }
+        if quality_stats is not None:
+            payload["quality"] = quality_stats
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    msg = format_daily_stability_message(ping, dt, reboot_count=reboot["today"])
+    msg = format_daily_stability_message(
+        ping,
+        dt,
+        reboot_count=reboot["today"],
+        quality_stats=quality_stats,
+    )
     header(f"安定レポート  ─  {dt.strftime('%Y/%m/%d')}", use_color=uc)
     print()
     for line in msg.splitlines():
@@ -370,7 +385,7 @@ def cmd_events(
         kv = "  ".join(
             f"{gray(sanitize_terminal_text(k), use_color=uc)}={_fmt_event_val(str(k), v)}"
             for k, v in e.items()
-            if k not in skip_keys
+            if k not in skip_keys and (v is not None or str(k).endswith("_ping_ms"))
         )
         print(
             f"  {pad_display(gray(ts, use_color=uc), col_ts)}  "

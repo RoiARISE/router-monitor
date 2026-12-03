@@ -699,6 +699,47 @@
     ['http', 'HTTP/HTTPS'],
   ];
 
+  const INCIDENT_KIND_LABELS = Object.assign(Object.create(null), {
+    router_lan_quality: 'ルーター LAN 品質劣化',
+    external_v4_quality: '外部 IPv4 品質劣化',
+    external_v6_quality: '外部 IPv6 品質劣化',
+    ipv4_only_down: 'IPv4 片系不通',
+    ipv6_only_down: 'IPv6 片系不通',
+    dns_router_fail: 'ルーター DNS 異常',
+    dns_ext_fail: '外部 DNS 異常',
+    http_fail: 'HTTP 到達性異常',
+  });
+
+  function getIncidentKindLabel(kind) {
+    const raw = String(kind || '-');
+    return Object.prototype.hasOwnProperty.call(INCIDENT_KIND_LABELS, raw)
+      ? INCIDENT_KIND_LABELS[raw]
+      : raw;
+  }
+
+  function fmtIncidentPeak(kind, peakValue) {
+    if (typeof peakValue !== 'number' || !Number.isFinite(peakValue)) return '-';
+    const raw = String(kind || '');
+    if (raw === 'ipv4_only_down' || raw === 'ipv6_only_down') {
+      return `${peakValue.toFixed(1)}%`;
+    }
+    if (raw === 'dns_router_fail' || raw === 'dns_ext_fail' || raw === 'http_fail') {
+      return `${peakValue.toFixed(1)}ms`;
+    }
+    return peakValue.toFixed(1);
+  }
+
+  function fmtAxisTime(tsSec, spanSec) {
+    if (typeof tsSec !== 'number' || !Number.isFinite(tsSec)) return '';
+    const d = new Date(tsSec * 1000);
+    if (Number.isNaN(d.getTime())) return '';
+    const pad2 = n => String(n).padStart(2, '0');
+    if (spanSec > 36 * 3600) {
+      return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`;
+    }
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
   function fmtPct(val) {
     if (typeof val !== 'number' || !Number.isFinite(val)) return '-';
     return `${val.toFixed(1)}%`;
@@ -771,6 +812,7 @@
         valueText: true,
         sub: wanSub,
         cls: (v4Ip || v6Ip) ? 'accent' : 'muted',
+        wide: true,
       },
     ];
   }
@@ -783,11 +825,23 @@
     if (!cardsEl || !barsEl) return;
 
     const available = Boolean(overview && overview.available);
+    const cardsData = available ? buildQualityCardsData(overview) : [];
+    const degradedCards = cardsData.filter(c => c.cls === 'red' || c.cls === 'orange').length;
     if (pillEl) {
       const openCount = (overview && Array.isArray(overview.open_incidents)) ? overview.open_incidents.length : 0;
-      pillEl.textContent = !available
-        ? 'データなし'
-        : (openCount > 0 ? `異常 ${openCount}件` : 'すべて正常');
+      if (!available) {
+        pillEl.textContent = 'データなし';
+        pillEl.className = 'count-pill';
+      } else if (openCount > 0) {
+        pillEl.textContent = `異常 ${openCount}件`;
+        pillEl.className = 'count-pill count-pill-bad';
+      } else if (degradedCards > 0) {
+        pillEl.textContent = `注意（直近異常 ${degradedCards}件）`;
+        pillEl.className = 'count-pill count-pill-warn';
+      } else {
+        pillEl.textContent = 'すべて正常';
+        pillEl.className = 'count-pill count-pill-ok';
+      }
     }
 
     if (!available) {
@@ -804,9 +858,9 @@
     barsEl.classList.remove('hidden');
 
     clearChildren(cardsEl);
-    for (const c of buildQualityCardsData(overview)) {
+    for (const c of cardsData) {
       const card = document.createElement('div');
-      card.className = 'card';
+      card.className = c.wide ? 'card card-wan' : 'card';
 
       const lbl = document.createElement('div');
       lbl.className = 'card-label';
@@ -828,9 +882,35 @@
 
     clearChildren(barsEl);
     const seriesMap = (overview.status_bars_24h && overview.status_bars_24h.series) || {};
-    for (const [key, label] of PROBE_BAR_LABELS) {
-      const slots = Array.isArray(seriesMap[key]) ? seriesMap[key] : [];
-      if (!slots.length) continue;
+    const barRows = PROBE_BAR_LABELS.filter(([key]) => Array.isArray(seriesMap[key]) && seriesMap[key].length > 0);
+    if (!barRows.length) return;
+
+    const legendBar = document.createElement('div');
+    legendBar.className = 'qbar-legend-bar';
+    const legendTitle = document.createElement('span');
+    legendTitle.textContent = '直近24時間ステータス（30分刻み・48スロット）';
+    const legendList = document.createElement('div');
+    legendList.className = 'qbar-legend';
+    for (const [st, txt] of [
+      ['ok', '正常'],
+      ['warn', '劣化・遅延'],
+      ['down', '不通・異常'],
+      ['none', 'データなし'],
+    ]) {
+      const item = document.createElement('span');
+      item.className = 'qbar-legend-item';
+      const sw = document.createElement('span');
+      sw.className = `qbar-swatch status-${st}`;
+      item.appendChild(sw);
+      item.appendChild(document.createTextNode(txt));
+      legendList.appendChild(item);
+    }
+    legendBar.appendChild(legendTitle);
+    legendBar.appendChild(legendList);
+    barsEl.appendChild(legendBar);
+
+    for (const [key, label] of barRows) {
+      const slots = seriesMap[key];
 
       const row = document.createElement('div');
       row.className = 'qbar-row';
@@ -858,6 +938,21 @@
       row.appendChild(track);
       barsEl.appendChild(row);
     }
+
+    const axisRow = document.createElement('div');
+    axisRow.className = 'qbar-axis-row';
+    const spacer = document.createElement('div');
+    spacer.className = 'qbar-axis-spacer';
+    const axis = document.createElement('div');
+    axis.className = 'qbar-axis';
+    for (const labelTxt of ['24時間前', '18時間前', '12時間前', '6時間前', '現在']) {
+      const sp = document.createElement('span');
+      sp.textContent = labelTxt;
+      axis.appendChild(sp);
+    }
+    axisRow.appendChild(spacer);
+    axisRow.appendChild(axis);
+    barsEl.appendChild(axisRow);
   }
 
   function buildPolylinePath(points, valueKey, xMin, xMax, yMin, yMax, width, height, pad) {
@@ -891,8 +986,8 @@
     clearChildren(container);
 
     const width = 600;
-    const height = 180;
-    const pad = { top: 12, right: 12, bottom: 22, left: 42 };
+    const height = 190;
+    const pad = { top: 12, right: 14, bottom: 28, left: 44 };
     const valueKey = options.valueKey || 'latency_ms';
     const reboots = Array.isArray(options.reboots) ? options.reboots : [];
 
@@ -918,6 +1013,7 @@
     let xMin = Math.min(...allTs);
     let xMax = Math.max(...allTs);
     if (xMax <= xMin) xMax = xMin + 60;
+    const xSpan = xMax - xMin;
 
     const yMin = typeof options.yMin === 'number' ? options.yMin : 0;
     let yMax = typeof options.yMax === 'number' ? options.yMax : Math.max(...allVals) * 1.15;
@@ -951,16 +1047,40 @@
       svg.appendChild(lbl);
     }
 
+    for (const frac of [0, 0.25, 0.5, 0.75, 1]) {
+      const x = pad.left + innerW * frac;
+      if (frac > 0 && frac < 1) {
+        const vline = document.createElementNS(svgNS, 'line');
+        vline.setAttribute('x1', x.toFixed(1));
+        vline.setAttribute('y1', String(pad.top));
+        vline.setAttribute('x2', x.toFixed(1));
+        vline.setAttribute('y2', String(height - pad.bottom));
+        vline.setAttribute('class', 'chart-vgrid-line');
+        svg.appendChild(vline);
+      }
+      const tLbl = document.createElementNS(svgNS, 'text');
+      tLbl.setAttribute('x', x.toFixed(1));
+      tLbl.setAttribute('y', String(height - 8));
+      tLbl.setAttribute('text-anchor', frac === 0 ? 'start' : (frac === 1 ? 'end' : 'middle'));
+      tLbl.setAttribute('class', 'chart-axis-text');
+      tLbl.textContent = fmtAxisTime(xMin + xSpan * frac, xSpan);
+      svg.appendChild(tLbl);
+    }
+
     for (const rb of reboots) {
       if (!rb || typeof rb.ts !== 'number') continue;
       if (rb.ts < xMin || rb.ts > xMax) continue;
-      const rx = pad.left + ((rb.ts - xMin) / (xMax - xMin)) * innerW;
+      const rx = pad.left + ((rb.ts - xMin) / xSpan) * innerW;
       const rline = document.createElementNS(svgNS, 'line');
       rline.setAttribute('x1', rx.toFixed(1));
       rline.setAttribute('y1', String(pad.top));
       rline.setAttribute('x2', rx.toFixed(1));
       rline.setAttribute('y2', String(height - pad.bottom));
       rline.setAttribute('class', 'chart-reboot-line');
+      const rtitle = document.createElementNS(svgNS, 'title');
+      const rbTs = rb.ts_iso ? fmtTs(rb.ts_iso) : fmtAxisTime(rb.ts, xSpan);
+      rtitle.textContent = rb.reason ? `再起動: ${rbTs} (${rb.reason})` : `再起動: ${rbTs}`;
+      rline.appendChild(rtitle);
       svg.appendChild(rline);
     }
 
@@ -1008,17 +1128,19 @@
 
       const tdKind = document.createElement('td');
       const badge = document.createElement('span');
-      badge.className = `badge ${inc.resolved_at_iso ? 'badge-gray' : 'badge-orange'}`;
-      badge.textContent = String(inc.kind || '-');
+      const openBadgeCls = inc.severity === 'critical' ? 'badge-red' : 'badge-orange';
+      badge.className = `badge ${inc.resolved_at_iso ? 'badge-gray' : openBadgeCls}`;
+      const rawKind = String(inc.kind || '-');
+      badge.textContent = getIncidentKindLabel(rawKind);
+      badge.title = rawKind;
       tdKind.appendChild(badge);
 
       const tdTarget = document.createElement('td');
       tdTarget.textContent = String(inc.target || '-');
 
       const tdPeak = document.createElement('td');
-      tdPeak.textContent = (typeof inc.peak_value === 'number' && Number.isFinite(inc.peak_value))
-        ? inc.peak_value.toFixed(1)
-        : '-';
+      tdPeak.className = 'ts-cell';
+      tdPeak.textContent = fmtIncidentPeak(inc.kind, inc.peak_value);
 
       const tdSummary = document.createElement('td');
       tdSummary.textContent = String(inc.summary || '-');
@@ -1066,9 +1188,11 @@
       tdVer.appendChild(badge);
 
       const tdIp = document.createElement('td');
+      tdIp.className = 'mono-wrap';
       tdIp.textContent = String(row.ip_address || '-');
 
       const tdPrev = document.createElement('td');
+      tdPrev.className = 'mono-wrap';
       tdPrev.textContent = row.previous_ip ? String(row.previous_ip) : '(初回)';
 
       const tdSrc = document.createElement('td');
