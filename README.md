@@ -33,6 +33,7 @@
 
 | 必要なもの | 確認方法 | 備考 |
 |---|---|---|
+| **Linux OS** | `uname -s` | Ubuntu / Debian / Raspberry Pi OS 等の Linux 環境向け（`ping` オプション・`/sys/class/net`・`nmcli`・`arping`・`systemd` 等は Linux 前提。macOS / Windows は非対応） |
 | **Python 3.9 以上** | `python3 --version` | 3.9 未満の場合は [python.org](https://www.python.org/downloads/) からインストール |
 | **Git**（任意） | `git --version` | リポジトリをクローンする場合のみ必要 |
 
@@ -128,7 +129,11 @@ pip install -r requirements.txt
 ```bash
 cp config.yaml.example config.yaml
 cp .env.example .env
+chmod 600 .env
 ```
+
+> [!IMPORTANT]
+> `.env` にはアクセストークンや Webhook URL などの機密情報が含まれるため、必ず `chmod 600 .env` で所有者のみ読み書き可能にしてください（`bash setup.sh` 使用時は自動で `600` に設定されます）。
 
 **`.env` の設定項目**
 機密情報を設定します。
@@ -157,20 +162,30 @@ MISSKEY_INSTANCE_URL=
 | `thresholds.cooldown_seconds` | 再起動後にルーターの起動を待つ秒数 |
 | `thresholds.reboot_lock_seconds` | 再起動後に次の再起動を禁止するロック秒数 |
 | `thresholds.max_retry` | 障害発生時の最大再起動試行回数 |
-| `thresholds.upstream_reboot_after_seconds` | 外部のみ不通が継続した場合にルーター再起動を行う秒数（例: 600、0で無効） |
-| `thresholds.upstream_reboot_after_seconds_limited` | NetworkManagerが「？」(limited)検知時の短縮再起動秒数（例: 300） |
+| `thresholds.verify_success_required` | 復旧検証（`VERIFYING`）で `NORMAL` 復帰に必要な連続成功回数 |
+| `thresholds.failed_resume_seconds` | `FAILED` 状態から監視（`SUSPECT`）を再開するまでの待機秒数（デフォルト 300） |
+| `thresholds.upstream_reboot_after_seconds` | 外部のみ不通が継続した場合にルーター再起動を行う秒数（テンプレート値 600、省略時デフォルト 0 で無効） |
+| `thresholds.upstream_reboot_after_seconds_limited` | NetworkManagerが「？」(limited)検知時の短縮再起動秒数（テンプレート値 300、省略時デフォルト 0 で無効） |
 | `thresholds.session_reset_seconds` | 復旧しない障害が長引いた際に再起動試行回数をリセットして再試行する間隔（秒、デフォルト1800=30分、0で無効） |
+| `interval_seconds` | 監視サイクルの実行間隔（秒、例: 30） |
+| `power_cycle.off_duration_seconds` | スマートプラグを OFF に保つ秒数（例: 30） |
 | `home_assistant.base_url` | Home Assistant のURL（例: `http://localhost:8123`） |
 | `home_assistant.entity_id` | 操作するスマートプラグのエンティティID |
 | `home_assistant.request_timeout_seconds` | Home Assistant へのリクエストタイムアウト秒数（Bluetoothプラグ考慮で35推奨） |
+| `home_assistant.retries` | スイッチ操作失敗時のリトライ回数（例: 3） |
+| `home_assistant.retry_interval_seconds` | スイッチ操作リトライ間の待機秒数（例: 5） |
 | `notify.discord_enabled` | Discord通知を有効にするか（true/false） |
 | `notify.misskey_enabled` | Misskey通知を有効にするか（true/false） |
 | `notify.misskey_visibility` | Misskeyノートの公開範囲（`public` / `home` / `followers` / `specified`、デフォルト `specified`） |
-| `notify.quiet_hours_enabled` | 夜間（睡眠時間帯）の即時通知を抑制するか（true/false、デフォルトtrue） |
-| `notify.quiet_hours_start` | 夜間通知抑制の開始時刻（例: "23:00"） |
-| `notify.quiet_hours_end` | 夜間通知抑制の終了時刻（例: "07:00"） |
+| `notify.quiet_hours_enabled` | 夜間（睡眠時間帯）の即時通知を抑制するか（`true`/`false`。`config.yaml.example` では `true`、キー省略時デフォルトは `false`） |
+| `notify.quiet_hours_start` | 夜間通知抑制の開始時刻（例: `"23:00"`） |
+| `notify.quiet_hours_end` | 夜間通知抑制の終了時刻（例: `"07:00"`） |
+| `logging.events_path` | イベントログ（JSONL）の出力先パス（例: `data/events.jsonl`） |
+| `logging.reboots_path` | 再起動履歴（JSONL）の出力先パス（例: `data/reboots.jsonl`） |
 | `logging.events_max_bytes` | `events.jsonl` のローテーション上限サイズ（バイト、デフォルト 10485760 = 10MB、0で無効） |
 | `logging.events_backup_count` | ローテーション済みイベントログの保持世代数（デフォルト 5） |
+| `arp.enabled` | 診断用 ARP チェックを有効にするか（`true`/`false`、デフォルト `false`。再起動判断には影響しません） |
+| `arp.interface` | ARP チェックに使用するネットワークインターフェース名（デフォルト `eth0`） |
 
 #### 3. データディレクトリの作成
 
@@ -223,6 +238,33 @@ python3 check_env.py --quiet
 ```
 
 終了コード: `0` = 全 OK、`1` = 警告あり（起動は可能）、`2` = エラーあり（起動不可）
+
+---
+
+## リレー動作テスト（`manual_relay_test.py`）
+
+Home Assistant 経由でスマートプラグが正しく制御できるか、ステートマシンを介さずに単体テストできます。
+
+> [!WARNING]
+> **サービス停止に関する注意**: `router-monitor` が systemd サービス等で稼働中に実機電源サイクルを実行すると、監視側が障害を検知して同時に再起動制御が競合する可能性があります。電源サイクルを伴うテストを行う前に、必ずサービスを停止してください（終了後に再起動してください）。
+> ```bash
+> sudo systemctl stop router-monitor
+> # ... テスト実行 ...
+> sudo systemctl start router-monitor
+> ```
+
+```bash
+source .venv/bin/activate
+
+# 疎通と現在状態の確認のみ（電源 OFF しない・安全）
+python3 manual_relay_test.py --dry-run
+
+# 電源サイクル実機テスト（実行前に [y/N] の確認プロンプトが表示されます）
+python3 manual_relay_test.py --off-duration 10
+
+# 確認プロンプトをスキップして実行する場合（--off-duration は 1〜600 秒）
+python3 manual_relay_test.py --off-duration 10 --yes
+```
 
 ---
 
@@ -286,17 +328,17 @@ journalctl -u router-monitor -f
 ## ログの照会・統計確認
 
 稼働状況は `data/` 内に JSON Lines 形式（`events.jsonl`, `reboots.jsonl`）で永続的に保存されます（サービス再起動後も消えません）。  
-確認方法は **CLI** と **Web ダッシュボード** の2通りです。どちらも追加パッケージは不要です。
+確認方法は **CLI** と **Web ダッシュボード** の2通りです。どちらも `requirements.txt` 以外の追加パッケージは不要ですが、設定読み込みに仮想環境（`.venv`）の依存パッケージを使用します。
 
 ---
 
 ### CLI ツール（`query.py`）
 
-ターミナルからカラー付きで確認できます。どのディレクトリからでも呼び出せるよう、エイリアスの設定を推奨します。
+ターミナルからカラー付きで確認できます。どのディレクトリからでも呼び出せるよう、仮想環境の Python を使ったエイリアスの設定を推奨します。
 
 ```bash
 # ~/.bashrc に追記（一度だけ実行）
-echo "alias router='python3 ~/router_reboot_system/router-monitor/query.py'" >> ~/.bashrc
+echo "alias router='~/router_reboot_system/router-monitor/.venv/bin/python3 ~/router_reboot_system/router-monitor/query.py'" >> ~/.bashrc
 source ~/.bashrc
 ```
 
@@ -305,7 +347,7 @@ source ~/.bashrc
 ```bash
 # 全体サマリー（再起動回数・今日の通信安定性）
 router
-# または: python3 query.py
+# または: .venv/bin/python3 query.py
 
 # 今日の安定レポート
 router --today
@@ -331,22 +373,23 @@ router --reboots
 
 ```bash
 cd ~/router_reboot_system/router-monitor
-python3 dashboard.py                 # http://localhost:8088 で起動 (ローカル限定)
-python3 dashboard.py --host 0.0.0.0  # 同一LAN内の別端末から開く場合
-python3 dashboard.py --port 9000     # ポートを変更する場合
+.venv/bin/python3 dashboard.py                 # http://localhost:8088 で起動 (ローカル限定・無認証)
+DASHBOARD_AUTH_TOKEN=your-secret .venv/bin/python3 dashboard.py --host 0.0.0.0  # 同一LAN内の別端末から開く場合（認証必須）
+DASHBOARD_BASIC_AUTH=admin:password .venv/bin/python3 dashboard.py --host 0.0.0.0  # Basic 認証で公開する場合
+.venv/bin/python3 dashboard.py --port 9000     # ポートを変更する場合
 ```
 
 ブラウザで **http://localhost:8088** を開いてください。  
 `Ctrl+C` で停止します。
 
 > [!WARNING]
-> **セキュリティに関する注意**: デフォルトでは `127.0.0.1`（ローカル環境限定）にバインドされます。`--host 0.0.0.0` を指定して起動すると同一LAN内の全ての端末からアクセス可能になります。この機能は認証機能を持たないため、インターネットに直接公開する（ポートフォワーディング等）ことは絶対に行わないでください。
+> **セキュリティに関する注意**: デフォルトでは `127.0.0.1`（ローカル環境限定）にバインドされます。`--host 0.0.0.0` などの非ループバックアドレスで起動する場合は、`DASHBOARD_BASIC_AUTH`（`user:pass` 形式）または `DASHBOARD_AUTH_TOKEN`（`Authorization: Bearer`）の設定が必須です（未設定時は起動を拒否します。明示的に `--allow-insecure-no-auth` を指定した場合のみ警告付きで無認証起動します）。いずれの場合もインターネットへ直接公開（ポートフォワーディング等）することは行わないでください。
 
 **表示内容：**
-- サマリーカード：累計・今日の再起動回数 / 今日の安定性 / 監視回数
-- イベントログ：色分けされた直近のイベントと Ping RTT（`ping_cycle` は切替ボタンで表示）
-- 再起動履歴：日時・試行回数・OFF 時間・理由の一覧
-- 自動更新：30 秒ごとに自動リフレッシュ
+- サマリーカード：監視稼働ステータス（最新 ping・RTT・遅延警告）/ 累計・選択日の再起動回数 / 通信安定性 / 監視回数（日付セレクタによる過去日参照対応）
+- イベントログ：日本語ラベル付き直近イベントと Ping RTT（`重要イベント` / `異常ping含む` / `すべて` の 3 段階フィルタ、イベント種別・キーワード検索、表示件数 30〜200 件の切替に対応）
+- 再起動履歴：日時・試行回数・OFF 時間・理由の一覧（内部スクロール・高さ切替・モバイル対応）
+- 自動更新：自動リフレッシュ（手動更新・一時停止・非表示タブ時の自動停止に対応）
 
 ---
 
@@ -441,22 +484,36 @@ mkdir -p data
 
 - `main.py`: プログラムのエントリーポイント。
 - `setup.sh`: セットアップを半自動化するスクリプト（初心者向け）。
-- `check_env.py`: 起動前に設定の問題を検出するチェックツール。
-- `query.py`: CLIログ照会ツール（カラー対応）。
-- `dashboard.py`: ブラウザで確認できる Web ダッシュボード。
-- `pyproject.toml`: パッケージ情報および `pytest` 設定。
+- `check_env.py`: 起動前に設定の問題を検出するチェックツール（`config.diagnose_config()` を利用）。
+- `manual_relay_test.py`: スマートプラグ電源サイクルの実機テストツール（`--dry-run` / 確認プロンプト対応）。
+- `query.py`: CLIログ照会ツール（カラー・`--json`・`--important`・`--event` 対応）。
+- `dashboard.py`: ブラウザで確認できる Web ダッシュボードの HTTP サーバーおよび CLI。
+- `pyproject.toml`: パッケージ定義（`setuptools`・`[project.scripts]`）および `pytest` / `ruff` / `mypy` 設定。
+- `requirements.txt` / `requirements-dev.txt` / `requirements.lock`: 実行用・開発用依存パッケージ定義およびバージョンロックファイル。
 - `config.yaml` / `.env`: 設定ファイル。
+- `scripts/disable_bt_autosuspend.sh`: Bluetooth USB アダプタの自動サスペンド無効化用 udev 設定スクリプト（Linux 向け）。
 - `systemd/router-monitor.service.example`: systemd サービスファイルのテンプレート。
 - `router_monitor/`: アプリケーションのコアロジック。
-  - `config.py`: 設定ファイルの読み込みとバリデーション。
-  - `checkers.py`: Ping（RTT計測含む）およびARPによる疎通確認処理。
-  - `events.py`: イベント種別・再起動理由のメタデータ定義。
+  - `env.py`: `PROJECT_ROOT` および `.env` ファイル読み込み（下位基盤モジュール）。
+  - `types.py`: 共通コールバック・プロトコル型エイリアス定義。
+  - `config.py`: 設定ファイルの読み込み・バリデーション・構造化診断 API（`diagnose_config()`）。
+  - `checkers.py`: Ping（並列実行・RTT計測含む）、ARP、NICリンクおよび Bluetooth 状態チェック。
+  - `events.py`: イベント種別・日本語ラベル・再起動理由のメタデータ定義。
   - `cli_utils.py`: CLI共通の引数・カラー・表示幅ヘルパー。
-  - `logging_utils.py`: JSON Lines ログ出力・ローテーション・逆順読み込み。
-  - `state_machines/`: 障害検知や再起動のステートマシン（状態遷移）ロジック。
-  - `relay/`: Home Assistant API経由でのスマートプラグ制御処理。
-  - `notify/`: Discord/Misskeyへの通知送信・保留再送処理。
-  - `stats.py`: JSON Linesログからの日次レポートや再起動統計の生成処理。
-  - `web/index.html`: Web ダッシュボード用 HTML テンプレート。
-- `data/`: `events.jsonl` や `reboots.jsonl` などのログデータが保存されます。
-- `tests/`: ユニットテスト群。`python3 -m pytest tests/` で実行できます。
+  - `logging_utils.py`: JSON Lines ログ出力（`state_events.jsonl` 併記対応）・ローテーション・逆順読み込み。
+  - `stats.py`: JSON Linesログからの日次レポート・安定性評価・最新監視稼働判定・再起動統計の算出。
+  - `dashboard_service.py`: Web ダッシュボードの集計・フィルタ・LRU キャッシュ・ETag 生成を担うサービス層。
+  - `state_machines/`: 障害検知や再起動のステートマシン（`router_sm.py`, `upstream_sm.py`）および通知文面プレゼンタ（`presenter.py`）。
+  - `relay/`: Home Assistant API 経由のスマートプラグ制御（`Relay` Protocol / `RelayController`）。
+  - `notify/`: Discord/Misskey への通知送信・夜間抑制・オフライン保留再送処理。
+  - `web/`: Web ダッシュボードの静的アセット（`index.html`, `styles.css`, `app.js`）。
+- `data/`: `events.jsonl` / `state_events.jsonl` / `reboots.jsonl` などのログデータが保存されます。
+- `tests/`: ユニットテスト群（共通フィクスチャ・環境変数隔離は `tests/conftest.py` に集約）。
+
+### テスト実行方法
+
+```bash
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+python3 -m pytest -v
+```
