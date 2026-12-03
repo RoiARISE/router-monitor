@@ -13,7 +13,10 @@ machines so it stays unit-testable without a real network or HA.
 """
 
 import argparse
+import concurrent.futures
 import errno
+import inspect
+import ipaddress
 import json
 import logging
 import os
@@ -42,9 +45,19 @@ from router_monitor.checkers import (
     nm_connectivity,
     bluetooth_powered,
 )
+from router_monitor.probes import (
+    ProbeResult,
+    check_dns_targets,
+    check_wan_ips,
+    http_check,
+    ping_targets_detailed,
+)
+from router_monitor.quality import QualityEvaluator
+from router_monitor.scheduler import TaskScheduler
+from router_monitor.storage import SqliteStore
 from router_monitor.state_machines.presenter import format_power_cycle_executed
 from router_monitor.state_machines.router_sm import RouterStateMachine, RouterState
-from router_monitor.state_machines.upstream_sm import UpstreamStateMachine
+from router_monitor.state_machines.upstream_sm import UpstreamState, UpstreamStateMachine
 from router_monitor.relay.home_assistant import RelayController
 from router_monitor.notify import Notifier
 from router_monitor.logging_utils import (
@@ -58,6 +71,7 @@ from router_monitor.stats import (
     get_reboot_stats,
     format_stats_message,
     get_daily_ping_stats,
+    get_daily_quality_stats,
     format_daily_stability_message,
 )
 
@@ -140,13 +154,23 @@ def _mirror_event_to_syslog(event: str, **fields) -> None:
         syslog.log(level, "[event] %s", event)
 
 
-def _attach_syslog_mirror(jlog: JsonlLogger) -> None:
-    """JsonlLogger.log_event をラップし、ping_cycle 以外の重要イベントを syslog へもミラーする。"""
+def _attach_syslog_mirror(
+    jlog: JsonlLogger,
+    store: Optional[SqliteStore] = None,
+) -> None:
+    """JsonlLogger.log_event をラップし、ping_cycle 以外の重要イベントを syslog / SQLite へもミラーする。"""
     orig_log_event = jlog.log_event
 
     def _mirrored_log_event(event: str, **fields) -> None:
         orig_log_event(event, **fields)
         _mirror_event_to_syslog(event, **fields)
+        if store is not None and event != "ping_cycle":
+            try:
+                store.record_cycle_batch(
+                    events=[{"ts": time.time(), "event": event, "fields": fields}]
+                )
+            except Exception as exc:
+                syslog.warning("failed to mirror event %s to sqlite: %s", event, exc)
 
     setattr(jlog, "log_event", _mirrored_log_event)
 
@@ -392,6 +416,215 @@ def _make_stop_signal_handler(
     return _handle_stop_signal
 
 
+_MAINTENANCE_INTERVAL_SECONDS = 3600.0
+_QUALITY_EVAL_LOCK = threading.Lock()
+
+
+def _should_suppress_quality(
+    router_sm: Any,
+    upstream_sm: Any,
+    *,
+    router_ok: bool = True,
+    external_ok: bool = True,
+) -> bool:
+    """ルーター障害・上流全断・NIC断中は品質アラートの評価・発報を抑制する。"""
+    if getattr(router_sm, "state", None) != RouterState.NORMAL:
+        return True
+    if getattr(upstream_sm, "state", None) == UpstreamState.DOWN:
+        return True
+    if not router_ok and not external_ok:
+        return True
+    if isinstance(router_sm, RouterStateMachine) and not router_sm.host_link_ok():
+        return True
+    return False
+
+
+def _evaluate_quality_safe(
+    quality_evaluator: Optional[QualityEvaluator],
+    results: list[ProbeResult],
+    *,
+    suppress: bool,
+    label: str,
+) -> None:
+    if quality_evaluator is None or not results:
+        return
+    try:
+        with _QUALITY_EVAL_LOCK:
+            quality_evaluator.evaluate(results, suppress=suppress)
+    except Exception as exc:
+        syslog.warning("quality_evaluator.evaluate failed for %s: %s", label, exc)
+
+
+def _infer_ipv4_or_none(host: str) -> Optional[int]:
+    """IPv4 リテラルなら 4、それ以外（ホスト名等）なら None を返す。"""
+    try:
+        return 4 if ipaddress.ip_address(host).version == 4 else None
+    except ValueError:
+        return None
+
+
+def _persist_cycle_batch(
+    store: Optional[SqliteStore],
+    samples: list[dict[str, Any]],
+    reboots: list[dict[str, Any]],
+) -> None:
+    """サイクルのサンプル・再起動記録を SQLite へ安全に保存する（失敗しても監視を止めない）。"""
+    if store is None or (not samples and not reboots):
+        return
+    try:
+        store.record_cycle_batch(samples=samples, reboots=reboots)
+    except Exception as exc:
+        syslog.warning("failed to persist cycle batch to sqlite: %s", exc)
+
+
+def _run_storage_maintenance(store: SqliteStore, retention_days: int) -> None:
+    """時間・日次ロールアップ集計と古い生サンプルのパージを安全に実行する。"""
+    try:
+        store.compute_hourly_rollups()
+        store.compute_daily_rollups()
+        store.purge_old_samples(retention_days)
+    except Exception as exc:
+        syslog.warning("sqlite maintenance failed: %s", exc)
+
+
+def build_quality_scheduler(
+    config: Config,
+    store: Optional[SqliteStore],
+    jlog: JsonlLogger,
+    *,
+    quality_evaluator: Optional[QualityEvaluator] = None,
+    suppress_fn: Optional[Any] = None,
+) -> Optional[TaskScheduler]:
+    """有効な品質診断プローブ（DNS / HTTP / WAN IP）用の TaskScheduler を構築する。"""
+    qm = config.quality_monitor
+    if not (qm.dns.enabled or qm.http.enabled or qm.wan_ip.enabled):
+        return None
+
+    scheduler = TaskScheduler(max_workers=4)
+
+    if qm.dns.enabled:
+        dns_cfg = qm.dns
+        router_srv = config.ping_targets.router_lan_ip if dns_cfg.check_router_dns else None
+        dns_timeout = max(5.0, dns_cfg.timeout_seconds * 2 + 2.0)
+
+        def _run_dns_task():
+            results = check_dns_targets(
+                router_srv,
+                dns_cfg.external_servers,
+                dns_cfg.query_domain,
+                timeout=float(dns_cfg.timeout_seconds),
+            )
+            if store is not None and results:
+                try:
+                    store.insert_probe_samples([r.to_sample_dict() for r in results])
+                except Exception as exc:
+                    syslog.warning("failed to persist dns samples to sqlite: %s", exc)
+            suppress = bool(suppress_fn()) if suppress_fn is not None else False
+            _evaluate_quality_safe(quality_evaluator, results, suppress=suppress, label="dns")
+            return results
+
+        scheduler.register(
+            "dns",
+            float(dns_cfg.interval_seconds),
+            _run_dns_task,
+            timeout_seconds=dns_timeout,
+        )
+
+    if qm.http.enabled:
+        http_cfg = qm.http
+        http_timeout = max(10.0, http_cfg.timeout_seconds * 2 + 2.0)
+
+        def _run_http_task():
+            targets = http_cfg.targets
+            if not targets:
+                return []
+            if len(targets) == 1:
+                t = targets[0]
+                results = [
+                    http_check(
+                        t.url,
+                        name=t.name,
+                        expected_status=t.expected_status,
+                        timeout=float(http_cfg.timeout_seconds),
+                    )
+                ]
+            else:
+                max_workers = min(len(targets), 8)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = [
+                        executor.submit(
+                            http_check,
+                            t.url,
+                            name=t.name,
+                            expected_status=t.expected_status,
+                            timeout=float(http_cfg.timeout_seconds),
+                        )
+                        for t in targets
+                    ]
+                    results = [f.result() for f in futures]
+            if store is not None and results:
+                try:
+                    store.insert_probe_samples([r.to_sample_dict() for r in results])
+                except Exception as exc:
+                    syslog.warning("failed to persist http samples to sqlite: %s", exc)
+            suppress = bool(suppress_fn()) if suppress_fn is not None else False
+            _evaluate_quality_safe(quality_evaluator, results, suppress=suppress, label="http")
+            return results
+
+        scheduler.register(
+            "http",
+            float(http_cfg.interval_seconds),
+            _run_http_task,
+            timeout_seconds=http_timeout,
+        )
+
+    if qm.wan_ip.enabled:
+        wan_cfg = qm.wan_ip
+        wan_timeout = max(10.0, wan_cfg.timeout_seconds * 2 + 2.0)
+        last_wan_ips: dict[int, Optional[str]] = {}
+        if store is not None:
+            try:
+                for ver, row in store.get_latest_wan_ips().items():
+                    last_wan_ips[ver] = row.get("ip_address")
+            except Exception as exc:
+                syslog.warning("failed to load latest wan ips from sqlite: %s", exc)
+
+        def _run_wan_ip_task():
+            v4_url = wan_cfg.v4_url or None
+            v6_url = wan_cfg.v6_url or None
+            res = check_wan_ips(v4_url, v6_url, timeout=float(wan_cfg.timeout_seconds))
+            for ip_ver, (ip_addr, err) in res.items():
+                if not ip_addr:
+                    if err:
+                        syslog.debug("wan_ip v%s check failed: %s", ip_ver, err)
+                    continue
+                prev_ip = last_wan_ips.get(ip_ver)
+                src_url = v4_url if ip_ver == 4 else v6_url
+                if store is not None:
+                    try:
+                        store.record_wan_ip(ip_ver, ip_addr, source=src_url)
+                    except Exception as exc:
+                        syslog.warning("failed to record wan_ip to sqlite: %s", exc)
+                if prev_ip is not None and prev_ip != ip_addr:
+                    jlog.log_event(
+                        "wan_ip_changed",
+                        ip_version=ip_ver,
+                        ip_address=ip_addr,
+                        previous_ip=prev_ip,
+                    )
+                last_wan_ips[ip_ver] = ip_addr
+            return res
+
+        scheduler.register(
+            "wan_ip",
+            float(wan_cfg.interval_seconds),
+            _run_wan_ip_task,
+            timeout_seconds=wan_timeout,
+        )
+
+    return scheduler
+
+
 def run_cycle(
     config: Config,
     router_sm: RouterStateMachine,
@@ -399,6 +632,9 @@ def run_cycle(
     jlog: JsonlLogger,
     notifier: Optional[Notifier] = None,
     stop_event: Optional[threading.Event] = None,
+    store: Optional[SqliteStore] = None,
+    scheduler: Optional[TaskScheduler] = None,
+    quality_evaluator: Optional[QualityEvaluator] = None,
 ) -> None:
     is_real_sm = isinstance(router_sm, RouterStateMachine)
     before_snapshot = _state_snapshot(router_sm) if is_real_sm else None
@@ -414,23 +650,137 @@ def run_cycle(
         if not recovered:
             return
 
-    all_hosts = [config.ping_targets.router_lan_ip, *config.ping_targets.external]
-    ping_results = ping_targets_parallel(all_hosts)
+    icmp_cfg = config.quality_monitor.icmp
+    use_detailed = icmp_cfg.count > 1 or bool(icmp_cfg.external_v6)
+    samples_to_store: list[dict[str, Any]] = []
+    icmp_probe_results: list[ProbeResult] = []
+    extra_cycle_fields: dict[str, Any] = {}
 
-    router_ok, router_ping_ms = ping_results.get(
-        config.ping_targets.router_lan_ip, (False, None)
-    )
+    if not use_detailed:
+        all_hosts = [config.ping_targets.router_lan_ip, *config.ping_targets.external]
+        ping_results = ping_targets_parallel(all_hosts)
 
-    external_ok = False
-    external_ping_ms = None
-    external_host: Optional[str] = None
-    for host in config.ping_targets.external:
-        ok, rtt_ms = ping_results.get(host, (False, None))
-        if ok:
-            external_ok = True
-            external_ping_ms = rtt_ms
-            external_host = host
-            break
+        router_ok, router_ping_ms = ping_results.get(
+            config.ping_targets.router_lan_ip, (False, None)
+        )
+
+        external_ok = False
+        external_ping_ms = None
+        external_host: Optional[str] = None
+        for host in config.ping_targets.external:
+            ok, rtt_ms = ping_results.get(host, (False, None))
+            if ok:
+                external_ok = True
+                external_ping_ms = rtt_ms
+                external_host = host
+                break
+
+        if store is not None or quality_evaluator is not None:
+            now_ts = time.time()
+            icmp_probe_results.append(
+                ProbeResult(
+                    probe_type="icmp_router",
+                    target=config.ping_targets.router_lan_ip,
+                    ok=router_ok,
+                    latency_ms=router_ping_ms,
+                    loss_pct=0.0 if router_ok else 100.0,
+                    ts=now_ts,
+                )
+            )
+            for host in config.ping_targets.external:
+                ok, rtt_ms = ping_results.get(host, (False, None))
+                icmp_probe_results.append(
+                    ProbeResult(
+                        probe_type="icmp_v4",
+                        target=host,
+                        ok=ok,
+                        latency_ms=rtt_ms,
+                        loss_pct=0.0 if ok else 100.0,
+                        ts=now_ts,
+                    )
+                )
+            if store is not None:
+                samples_to_store = [r.to_sample_dict() for r in icmp_probe_results]
+    else:
+        targets: list[tuple[str, str, Optional[int]]] = [
+            (
+                "icmp_router",
+                config.ping_targets.router_lan_ip,
+                _infer_ipv4_or_none(config.ping_targets.router_lan_ip),
+            )
+        ]
+        for host in config.ping_targets.external:
+            targets.append(("icmp_v4", host, _infer_ipv4_or_none(host)))
+        for host in icmp_cfg.external_v6:
+            targets.append(("icmp_v6", host, 6))
+
+        detailed_results = ping_targets_detailed(
+            targets,
+            count=icmp_cfg.count,
+            interval_ms=icmp_cfg.interval_ms,
+        )
+
+        router_res = detailed_results.get(("icmp_router", config.ping_targets.router_lan_ip))
+        router_ok = bool(router_res.ok) if router_res is not None else False
+        router_ping_ms = router_res.latency_ms if router_res is not None else None
+        extra_cycle_fields["router_loss_pct"] = router_res.loss_pct if router_res is not None else None
+        extra_cycle_fields["router_jitter_ms"] = router_res.jitter_ms if router_res is not None else None
+
+        ext_v4_results = [
+            detailed_results[("icmp_v4", host)]
+            for host in config.ping_targets.external
+            if ("icmp_v4", host) in detailed_results
+        ]
+        external_v4_ok = False
+        external_ping_ms = None
+        external_host = None
+        external_loss_pct: Optional[float] = None
+        external_jitter_ms: Optional[float] = None
+        for res in ext_v4_results:
+            if res.ok:
+                external_v4_ok = True
+                external_ping_ms = res.latency_ms
+                external_host = res.target
+                external_loss_pct = res.loss_pct
+                external_jitter_ms = res.jitter_ms
+                break
+        if not external_v4_ok and ext_v4_results:
+            external_loss_pct = ext_v4_results[0].loss_pct
+            external_jitter_ms = ext_v4_results[0].jitter_ms
+
+        ext_v6_results = [
+            detailed_results[("icmp_v6", host)]
+            for host in icmp_cfg.external_v6
+            if ("icmp_v6", host) in detailed_results
+        ]
+        external_v6_ok: Optional[bool] = None
+        external_v6_ping_ms: Optional[float] = None
+        external_v6_loss_pct: Optional[float] = None
+        if ext_v6_results:
+            external_v6_ok = False
+            for res in ext_v6_results:
+                if res.ok:
+                    external_v6_ok = True
+                    external_v6_ping_ms = res.latency_ms
+                    external_v6_loss_pct = res.loss_pct
+                    break
+            if not external_v6_ok:
+                external_v6_loss_pct = ext_v6_results[0].loss_pct
+
+        external_ok = external_v4_ok if config.ping_targets.external else bool(external_v6_ok)
+        if not config.ping_targets.external and external_v6_ok:
+            external_ping_ms = external_v6_ping_ms
+
+        extra_cycle_fields["external_loss_pct"] = external_loss_pct
+        extra_cycle_fields["external_jitter_ms"] = external_jitter_ms
+        if icmp_cfg.external_v6:
+            extra_cycle_fields["external_v6_ok"] = external_v6_ok
+            extra_cycle_fields["external_v6_ping_ms"] = external_v6_ping_ms
+            extra_cycle_fields["external_v6_loss_pct"] = external_v6_loss_pct
+
+        icmp_probe_results = list(detailed_results.values())
+        if store is not None:
+            samples_to_store = [res.to_sample_dict() for res in icmp_probe_results]
 
     # 最新サイクルのオンライン状態を Notifier アダプタへ反映（外部不通時の通常通知を非同期保留）
     for sm in (router_sm, upstream_sm):
@@ -455,6 +805,20 @@ def run_cycle(
     upstream_sm.tick(router_ok, external_ok, nm_connectivity=conn)
     router_sm.tick(router_ok, external_ok, connectivity=conn)
 
+    if quality_evaluator is not None and icmp_probe_results:
+        suppress_quality = _should_suppress_quality(
+            router_sm,
+            upstream_sm,
+            router_ok=router_ok,
+            external_ok=external_ok,
+        )
+        _evaluate_quality_safe(
+            quality_evaluator,
+            icmp_probe_results,
+            suppress=suppress_quality,
+            label="icmp",
+        )
+
     raw_fail_count = getattr(router_sm, "fail_count", None)
     fail_count = (
         raw_fail_count
@@ -474,13 +838,16 @@ def run_cycle(
         upstream_state=upstream_sm.state.value,
         nm_connectivity=conn,
         bt_powered=bluetooth_powered(),
+        **extra_cycle_fields,
     )
 
+    reboots_to_store: list[dict[str, Any]] = []
     command = router_sm.pending_power_cycle_command() if is_real_sm else None
     if command is not None or router_sm.awaiting_power_cycle:
         if stop_event is not None and stop_event.is_set():
             syslog.info("stop requested; skipping new power cycle")
             jlog.log_event("power_cycle_skipped_due_to_stop")
+            _persist_cycle_batch(store, samples_to_store, reboots_to_store)
             if is_real_sm and _state_snapshot(router_sm) != before_snapshot:
                 _save_persisted_state(_state_file_path(config), router_sm)
             return
@@ -495,14 +862,31 @@ def run_cycle(
                 off_duration_seconds=config.power_cycle.off_duration_seconds,
                 reason=reason,
             )
+            if store is not None:
+                reboots_to_store.append(
+                    {
+                        "ts": time.time(),
+                        "attempt": router_sm.retry_count,
+                        "off_duration_seconds": config.power_cycle.off_duration_seconds,
+                        "reason": reason,
+                    }
+                )
             stats = get_reboot_stats(config.logging.reboots_path)
             reason_str = format_reboot_reason_notify(reason)
             router_sm.notify(
                 format_power_cycle_executed(reason_str, format_stats_message(stats))
             )
 
+    _persist_cycle_batch(store, samples_to_store, reboots_to_store)
+
     if is_real_sm and _state_snapshot(router_sm) != before_snapshot:
         _save_persisted_state(_state_file_path(config), router_sm)
+
+    if scheduler is not None and (stop_event is None or not stop_event.is_set()):
+        try:
+            scheduler.run_due()
+        except Exception as exc:
+            syslog.warning("quality scheduler run_due failed: %s", exc)
 
 
 def _maybe_send_daily_report(
@@ -535,8 +919,19 @@ def _maybe_send_daily_report(
             else get_daily_ping_stats(config.logging.events_path, yesterday)
         )
         reboot_stats = get_reboot_stats(config.logging.reboots_path, yesterday)
+        quality_stats = None
+        if config.storage.enabled and config.storage.sqlite_path:
+            try:
+                quality_stats = get_daily_quality_stats(
+                    config.storage.sqlite_path, report_date
+                )
+            except Exception as exc:
+                syslog.warning("failed to load daily quality stats: %s", exc)
         msg = format_daily_stability_message(
-            ping_stats, yesterday, reboot_count=reboot_stats["today"]
+            ping_stats,
+            yesterday,
+            reboot_count=reboot_stats["today"],
+            quality_stats=quality_stats,
         )
         result = notifier.send(msg, force=True)
         delivered = result is not False
@@ -698,8 +1093,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     relay: Optional[RelayController] = None
     notifier: Optional[Notifier] = None
     router_sm: Optional[RouterStateMachine] = None
+    store: Optional[SqliteStore] = None
+    quality_scheduler: Optional[TaskScheduler] = None
     state_path = _state_file_path(config)
     try:
+        if config.storage.enabled and config.storage.sqlite_path:
+            try:
+                Path(config.storage.sqlite_path).parent.mkdir(parents=True, exist_ok=True)
+                store = SqliteStore(config.storage.sqlite_path)
+            except Exception as exc:
+                syslog.warning(
+                    "failed to initialize sqlite store (%s): %s",
+                    config.storage.sqlite_path,
+                    exc,
+                )
+
         jlog = JsonlLogger(
             config.logging.events_path,
             config.logging.reboots_path,
@@ -707,7 +1115,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             backup_count=config.logging.events_backup_count,
             state_events_path=config.logging.state_events_path,
         )
-        _attach_syslog_mirror(jlog)
+        _attach_syslog_mirror(jlog, store=store)
 
         relay = RelayController.from_config(config, logger=jlog.as_logger_fn())
 
@@ -742,6 +1150,23 @@ def main(argv: Optional[list[str]] = None) -> int:
             logger=jlog.as_logger_fn(),
             notifier=notify_adapter,
         )
+        quality_evaluator = QualityEvaluator.from_config(
+            config,
+            store=store,
+            logger=jlog.as_logger_fn(),
+            notifier=notify_adapter,
+        )
+
+        def _suppress_quality() -> bool:
+            return _should_suppress_quality(router_sm, upstream_sm)
+
+        quality_scheduler = build_quality_scheduler(
+            config,
+            store,
+            jlog,
+            quality_evaluator=quality_evaluator,
+            suppress_fn=_suppress_quality,
+        )
 
         stop_event = threading.Event()
         stop_signal_state: dict[str, Optional[int]] = {"signum": None}
@@ -764,6 +1189,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
 
         next_tick = time.monotonic() + config.interval_seconds
+        next_maintenance = time.monotonic() + _MAINTENANCE_INTERVAL_SECONDS
         while not stop_event.is_set():
             now_dt = datetime.now().astimezone()
             _report_date = _maybe_send_daily_report(
@@ -776,13 +1202,23 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
 
             try:
+                cycle_kwargs: dict[str, Any] = {
+                    "notifier": notifier,
+                    "stop_event": stop_event,
+                }
+                run_cycle_params = inspect.signature(run_cycle).parameters
+                if store is not None and "store" in run_cycle_params:
+                    cycle_kwargs["store"] = store
+                if quality_scheduler is not None and "scheduler" in run_cycle_params:
+                    cycle_kwargs["scheduler"] = quality_scheduler
+                if quality_evaluator is not None and "quality_evaluator" in run_cycle_params:
+                    cycle_kwargs["quality_evaluator"] = quality_evaluator
                 run_cycle(
                     config,
                     router_sm,
                     upstream_sm,
                     jlog,
-                    notifier=notifier,
-                    stop_event=stop_event,
+                    **cycle_kwargs,
                 )
             except Exception as exc:
                 # A single bad cycle (e.g. transient ping subprocess
@@ -795,6 +1231,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                     error_type=type(exc).__name__,
                     error=str(exc),
                 )
+
+            if store is not None and time.monotonic() >= next_maintenance:
+                _run_storage_maintenance(store, config.storage.raw_retention_days)
+                next_maintenance = time.monotonic() + _MAINTENANCE_INTERVAL_SECONDS
 
             wait_sec, next_tick = _compute_next_wait(
                 next_tick, time.monotonic(), config.interval_seconds
@@ -825,6 +1265,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                 notifier.close()
             except Exception as exc:
                 syslog.debug("notifier.close failed: %s", exc)
+        if quality_scheduler is not None:
+            try:
+                quality_scheduler.close(wait=False)
+            except Exception as exc:
+                syslog.debug("quality_scheduler.close failed: %s", exc)
+        if store is not None:
+            try:
+                store.close()
+            except Exception as exc:
+                syslog.debug("store.close failed: %s", exc)
         _release_instance_lock(instance_lock)
 
 

@@ -1,0 +1,261 @@
+import dataclasses
+import json
+import os
+import stat
+import threading
+
+import pytest
+
+from router_monitor.storage import SqliteStore
+from router_monitor.storage.migrate_jsonl import main as migrate_main
+from router_monitor.storage.migrate_jsonl import migrate_jsonl_to_sqlite
+
+H = 3600
+BASE = 1_700_000_000 // 86400 * 86400  # UTC midnight
+
+
+def S(ts, ok=True, lat=10.0, ptype="icmp_v4", target="1.1.1.1", **kw):
+    d = dict(ts=ts, probe_type=ptype, target=target, ok=ok, latency_ms=lat)
+    d.update(kw)
+    return d
+
+
+@pytest.fixture
+def store(tmp_path):
+    s = SqliteStore(tmp_path / "m.db")
+    yield s
+    s.close()
+
+
+def test_schema_and_pragmas(store, tmp_path):
+    assert store.schema_version() == 1
+    assert store.connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    names = {r[0] for r in store.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"probe_samples", "hourly_rollups", "daily_rollups", "incidents",
+            "wan_ip_history", "reboots", "events"} <= names
+    idx = {r[0] for r in store.connection.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert any("type_ts" in i for i in idx)
+    assert stat.S_IMODE(os.stat(tmp_path / "m.db").st_mode) == 0o600
+
+
+def test_reopen_keeps_data(tmp_path):
+    with SqliteStore(tmp_path / "a.db") as s:
+        s.insert_probe_samples([S(BASE)])
+    with SqliteStore(tmp_path / "a.db") as s:
+        assert len(s.get_latest_samples()) == 1
+
+
+@dataclasses.dataclass
+class Sample:
+    ts: float
+    probe_type: str
+    target: str
+    ok: bool
+    latency_ms: float = None
+
+
+def test_insert_dict_and_dataclass(store):
+    n = store.insert_probe_samples([S(BASE), Sample(BASE + 1, "dns", "x", False)])
+    assert n == 2
+    rows = store.get_timeseries("dns", 0)
+    assert rows[0]["ok"] == 0 and rows[0]["ts_iso"]
+
+
+def test_insert_atomic_on_bad_sample(store):
+    with pytest.raises(ValueError):
+        store.insert_probe_samples([S(BASE), {"ts": 1}])
+    assert store.get_timeseries("icmp_v4", 0) == []
+
+
+def test_record_cycle_batch(store):
+    r = store.record_cycle_batch(
+        samples=[S(BASE)],
+        events=[{"ts": BASE, "event": "x", "fields": {"a": 1}}],
+        reboots=[{"ts": BASE, "attempt": 1, "off_duration_seconds": 30, "extra": {"k": 2}}])
+    assert r == {"samples": 1, "events": 1, "reboots": 1}
+    assert json.loads(store.get_events()[0]["fields_json"]) == {"a": 1}
+    assert json.loads(store.get_reboots()[0]["extra_json"]) == {"k": 2}
+
+
+def test_incidents(store):
+    i = store.open_incident("loss", "router", "warn", started_at=BASE, peak_value=5)
+    assert [x["id"] for x in store.get_open_incidents()] == [i]
+    assert store.update_incident_peak(i, 3) is True
+    assert store.get_incidents()[0]["peak_value"] == 5
+    store.update_incident_peak(i, 9)
+    assert store.resolve_incident(i, resolved_at=BASE + 60, summary="ok") is True
+    assert store.resolve_incident(i) is False
+    row = store.get_incidents()[0]
+    assert row["peak_value"] == 9 and row["resolved_at"] == BASE + 60 and row["summary"] == "ok"
+    assert store.get_open_incidents() == []
+
+
+def test_wan_ip(store):
+    assert store.record_wan_ip(4, "1.2.3.4", ts=BASE) is True
+    assert store.record_wan_ip(4, "1.2.3.4", ts=BASE + 1) is False
+    assert store.record_wan_ip(6, "::1", ts=BASE) is True
+    assert store.record_wan_ip(4, "5.6.7.8", source="s", ts=BASE + 2) is True
+    latest = store.get_latest_wan_ips()
+    assert latest[4]["ip_address"] == "5.6.7.8" and latest[4]["previous_ip"] == "1.2.3.4"
+    assert latest[6]["previous_ip"] is None
+    assert len(store.get_wan_ip_history()) == 3
+
+
+def test_hourly_rollups(store):
+    lats = list(range(1, 21))  # 1..20
+    store.insert_probe_samples(
+        [S(BASE + i, lat=float(v), loss_pct=1.0, jitter_ms=2.0) for i, v in enumerate(lats)]
+        + [S(BASE + 30, ok=False, lat=None, loss_pct=100.0)]
+        + [S(BASE + H + 1, lat=50.0)])
+    assert store.compute_hourly_rollups() == 2
+    rows = store.get_timeseries("icmp_v4", BASE, use_rollups=True)
+    r = rows[0]
+    assert r["samples"] == 21 and r["ok_count"] == 20
+    assert r["avg_latency_ms"] == pytest.approx(10.5)
+    assert r["p95_latency_ms"] == 19.0 and r["max_latency_ms"] == 20.0
+    assert r["avg_loss_pct"] == pytest.approx((20 + 100) / 21)
+    assert r["avg_jitter_ms"] == 2.0
+    assert rows[1]["bucket_ts"] == BASE + H
+    # incremental recompute is idempotent
+    store.compute_hourly_rollups(BASE + H)
+    assert store.connection.execute("SELECT COUNT(*) FROM hourly_rollups").fetchone()[0] == 2
+
+
+def test_daily_rollups(store):
+    store.insert_probe_samples([S(BASE + 10, lat=10.0), S(BASE + 5 * H, lat=30.0),
+                                S(BASE + 86400 + 1, lat=7.0)])
+    assert store.compute_daily_rollups() == 2
+    rows = store.connection.execute("SELECT * FROM daily_rollups ORDER BY day").fetchall()
+    assert rows[0]["samples"] == 2 and rows[0]["avg_latency_ms"] == 20.0 and rows[0]["max_latency_ms"] == 30.0
+    assert store.compute_daily_rollups(since_day=rows[1]["day"]) == 1
+
+
+def test_purge_keeps_rollups(store):
+    now = BASE + 100 * 86400
+    store.insert_probe_samples([S(BASE + 10, lat=10.0), S(now - 10, lat=5.0)])
+    assert store.purge_old_samples(30, now_ts=now) == 1
+    assert len(store.get_timeseries("icmp_v4", 0)) == 1
+    assert store.connection.execute("SELECT COUNT(*) FROM hourly_rollups").fetchone()[0] >= 1
+    assert store.connection.execute("SELECT COUNT(*) FROM daily_rollups").fetchone()[0] >= 1
+    assert store.purge_old_samples(30, now_ts=now) == 0
+
+
+def test_latest_and_timeseries(store):
+    store.insert_probe_samples([S(BASE, lat=1.0), S(BASE + 1, lat=2.0), S(BASE, ptype="dns", target="d")])
+    lat = {(r["probe_type"], r["target"]): r["latency_ms"] for r in store.get_latest_samples()}
+    assert lat == {("icmp_v4", "1.1.1.1"): 2.0, ("dns", "d"): 1.0 if False else 10.0}
+    assert len(store.get_timeseries("icmp_v4", BASE, BASE)) == 1
+    assert len(store.get_timeseries("icmp_v4", BASE)) == 2
+
+
+def test_limits_order(store):
+    store.record_cycle_batch(events=[{"ts": BASE + i, "event": "e"} for i in range(5)],
+                             reboots=[{"ts": BASE + i} for i in range(5)])
+    assert [e["ts"] for e in store.get_events(2)] == [BASE + 4, BASE + 3]
+    assert len(store.get_reboots(3)) == 3
+
+
+def test_thread_safety(store):
+    def work(k):
+        for i in range(25):
+            store.insert_probe_samples([S(BASE + k * 100 + i)])
+    ts = [threading.Thread(target=work, args=(k,)) for k in range(8)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert len(store.get_timeseries("icmp_v4", 0)) == 200
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs non-root POSIX")
+def test_read_only_in_readonly_dir(tmp_path):
+    d = tmp_path / "ro"
+    d.mkdir()
+    db = d / "m.db"
+    with SqliteStore(db) as s:
+        s.insert_probe_samples([S(BASE)])
+        s.record_wan_ip(4, "1.1.1.1")
+    os.chmod(db, 0o444)
+    os.chmod(d, 0o555)
+    try:
+        with SqliteStore(db, read_only=True) as r:
+            assert len(r.get_latest_samples()) == 1
+            assert r.get_latest_wan_ips()[4]["ip_address"] == "1.1.1.1"
+            with pytest.raises(RuntimeError):
+                r.insert_probe_samples([S(BASE)])
+        import sqlite3
+        c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5.0)
+        assert c.execute("SELECT COUNT(*) FROM probe_samples").fetchone()[0] == 1
+        c.close()
+    finally:
+        os.chmod(d, 0o755)
+
+
+def test_read_only_missing_db(tmp_path):
+    import sqlite3
+    with pytest.raises(sqlite3.OperationalError):
+        SqliteStore(tmp_path / "none.db", read_only=True)
+
+
+# ---- migration ----
+def _write_logs(tmp_path):
+    ev = tmp_path / "events.jsonl"
+    rb = tmp_path / "reboots.jsonl"
+    ev.write_text("\n".join([
+        json.dumps({"timestamp": "2026-11-30T19:05:12+09:00", "event": "monitor_started"}),
+        json.dumps({"timestamp": "2026-11-30T19:05:42+09:00", "event": "ping_cycle", "router_ok": True,
+                    "external_ok": False, "router_ping_ms": 3.3, "external_ping_ms": None,
+                    "external_host": "8.8.8.8"}),
+        "{not json", "", "[1,2]",
+        json.dumps({"timestamp": "bad", "event": "x"}),
+        json.dumps({"timestamp": "2026-11-30T19:06:00+09:00", "event": "router_down", "n": 3}),
+    ]) + "\n")
+    rb.write_text(json.dumps({"timestamp": "2026-06-21T01:33:42+09:00", "event": "reboot",
+                              "attempt": 1, "off_duration_seconds": 30}) + "\n{broken\n")
+    return ev, rb
+
+
+def test_migrate(tmp_path):
+    ev, rb = _write_logs(tmp_path)
+    db = tmp_path / "x.db"
+    st = migrate_jsonl_to_sqlite(ev, rb, db)
+    assert st["samples"] == 2 and st["events"] == 2 and st["reboots"] == 1
+    assert st["skipped_corrupt"] == 4
+    with SqliteStore(db, read_only=True) as s:
+        by = {r["probe_type"]: r for r in s.get_latest_samples()}
+        assert by["icmp_router"]["latency_ms"] == 3.3 and by["icmp_router"]["ok"] == 1
+        assert by["icmp_v4"]["ok"] == 0 and by["icmp_v4"]["target"] == "8.8.8.8"
+        names = {e["event"] for e in s.get_events()}
+        assert names == {"monitor_started", "router_down"}
+        assert s.get_reboots()[0]["off_duration_seconds"] == 30
+    # idempotent
+    st2 = migrate_jsonl_to_sqlite(ev, rb, db)
+    assert st2["samples"] == st2["events"] == st2["reboots"] == 0
+    assert st2["skipped_duplicate"] == 5
+
+
+def test_migrate_missing_files_and_cli(tmp_path, capsys):
+    db = tmp_path / "y.db"
+    assert migrate_jsonl_to_sqlite(tmp_path / "no", None, db)["samples"] == 0
+    ev, rb = _write_logs(tmp_path)
+    assert migrate_main(["--events", str(ev), "--reboots", str(rb), "--db", str(tmp_path / "z.db")]) == 0
+    assert json.loads(capsys.readouterr().out)["reboots"] == 1
+
+
+def test_rollups_not_corrupted_after_partial_purge(store):
+    store.insert_probe_samples([S(BASE + i * 10, lat=10.0) for i in range(10)])
+    store.compute_hourly_rollups()
+    store.compute_daily_rollups()
+    # cutoff mid-hour: deletes first 5 samples
+    assert store.purge_old_samples(1, now_ts=BASE + 50 + 86400) == 5
+    store.compute_hourly_rollups()
+    store.compute_daily_rollups()
+    assert store.connection.execute("SELECT samples FROM hourly_rollups").fetchone()[0] == 10
+    assert store.connection.execute("SELECT samples FROM daily_rollups").fetchone()[0] == 10
+
+
+def test_read_only_path_with_special_chars(tmp_path):
+    d = tmp_path / "we?ird#dir%20"
+    d.mkdir()
+    with SqliteStore(d / "m.db") as s:
+        s.insert_probe_samples([S(BASE)])
+    with SqliteStore(d / "m.db", read_only=True) as r:
+        assert len(r.get_latest_samples()) == 1

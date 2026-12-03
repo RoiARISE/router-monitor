@@ -1111,6 +1111,451 @@ def test_daily_stability_report_logs_full_stats_fields_for_o1_lookup():
         assert rep["external_success_rate"] == 95.0
 
 
+def test_run_cycle_multipacket_and_ipv6_stores_batch_and_partial_loss_is_ok():
+    from router_monitor.config import IcmpQualityConfig, QualityMonitorConfig
+    from router_monitor.probes import ProbeResult
+    from router_monitor.storage import SqliteStore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        cfg = make_config(
+            tmp_path,
+            ping_targets=PingTargets(router_lan_ip="192.168.0.1", external=["1.1.1.1"]),
+            quality_monitor=QualityMonitorConfig(
+                icmp=IcmpQualityConfig(count=4, interval_ms=200, external_v6=["2606:4700:4700::1111"])
+            ),
+        )
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        router_sm, upstream_sm = _make_state_machines()
+
+        detailed_map = {
+            ("icmp_router", "192.168.0.1"): ProbeResult(
+                probe_type="icmp_router",
+                target="192.168.0.1",
+                ok=True,
+                latency_ms=1.2,
+                rtt_min_ms=0.8,
+                rtt_max_ms=1.8,
+                jitter_ms=0.4,
+                loss_pct=25.0,
+                transmitted=4,
+                received=3,
+                ts=1700000000.0,
+            ),
+            ("icmp_v4", "1.1.1.1"): ProbeResult(
+                probe_type="icmp_v4",
+                target="1.1.1.1",
+                ok=True,
+                latency_ms=11.0,
+                rtt_min_ms=10.0,
+                rtt_max_ms=12.0,
+                jitter_ms=0.9,
+                loss_pct=0.0,
+                transmitted=4,
+                received=4,
+                ts=1700000000.0,
+            ),
+            ("icmp_v6", "2606:4700:4700::1111"): ProbeResult(
+                probe_type="icmp_v6",
+                target="2606:4700:4700::1111",
+                ok=False,
+                loss_pct=100.0,
+                transmitted=4,
+                received=0,
+                error="100% packet loss",
+                ts=1700000000.0,
+            ),
+        }
+
+        with SqliteStore(tmp_path / "monitor.db") as store:
+            with (
+                patch.object(monitor_main, "ping_targets_parallel") as mock_legacy,
+                patch.object(monitor_main, "ping_targets_detailed", return_value=detailed_map) as mock_det,
+                patch.object(monitor_main, "nm_connectivity", return_value="full"),
+                patch.object(monitor_main, "bluetooth_powered", return_value=True),
+            ):
+                monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, store=store)
+
+            mock_legacy.assert_not_called()
+            mock_det.assert_called_once()
+            # Partial loss (25%) is still ok=True -> state machines see True, True (no reboot trigger)
+            router_sm.tick.assert_called_once_with(True, True, connectivity=None)
+            upstream_sm.tick.assert_called_once_with(True, True, nm_connectivity=None)
+
+            samples = { (s["probe_type"], s["target"]): s for s in store.get_latest_samples() }
+            assert len(samples) == 3
+            assert samples[("icmp_router", "192.168.0.1")]["loss_pct"] == 25.0
+            assert samples[("icmp_router", "192.168.0.1")]["jitter_ms"] == 0.4
+            assert samples[("icmp_router", "192.168.0.1")]["ok"] == 1
+            assert samples[("icmp_v6", "2606:4700:4700::1111")]["ok"] == 0
+            assert samples[("icmp_v6", "2606:4700:4700::1111")]["loss_pct"] == 100.0
+
+        entry = json.loads(Path(cfg.logging.events_path).read_text(encoding="utf-8").strip())
+        assert entry["router_loss_pct"] == 25.0
+        assert entry["router_jitter_ms"] == 0.4
+        assert entry["external_loss_pct"] == 0.0
+        assert entry["external_v6_ok"] is False
+        assert entry["external_v6_loss_pct"] == 100.0
+
+
+def test_run_cycle_records_reboot_to_both_jsonl_and_sqlite():
+    from router_monitor.storage import SqliteStore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        cfg = make_config(tmp_path)
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        router_sm, upstream_sm = _make_state_machines()
+        router_sm.awaiting_power_cycle = True
+        router_sm.reboot_reason = "router_down"
+        router_sm.retry_count = 1
+        router_sm.perform_power_cycle.return_value = True
+
+        with SqliteStore(tmp_path / "monitor.db") as store:
+            with (
+                patch.object(
+                    monitor_main,
+                    "ping_targets_parallel",
+                    return_value={
+                        "192.168.0.1": (False, None),
+                        "1.1.1.1": (False, None),
+                        "8.8.8.8": (False, None),
+                    },
+                ),
+                patch.object(monitor_main, "nm_connectivity", return_value="none"),
+                patch.object(monitor_main, "bluetooth_powered", return_value=True),
+            ):
+                monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, store=store)
+
+            reboots_db = store.get_reboots()
+            assert len(reboots_db) == 1
+            assert reboots_db[0]["reason"] == "router_down"
+            assert reboots_db[0]["attempt"] == 1
+            assert len(store.get_latest_samples()) == 2
+
+        reboots_jsonl = [
+            json.loads(line)
+            for line in Path(cfg.logging.reboots_path).read_text(encoding="utf-8").splitlines()
+        ]
+        assert len(reboots_jsonl) == 1
+        assert reboots_jsonl[0]["reason"] == "router_down"
+
+
+def test_run_cycle_survives_sqlite_store_failure():
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = make_config(Path(tmp))
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        router_sm, upstream_sm = _make_state_machines()
+        bad_store = MagicMock()
+        bad_store.record_cycle_batch.side_effect = RuntimeError("disk full")
+
+        with (
+            patch.object(
+                monitor_main,
+                "ping_targets_parallel",
+                return_value={
+                    "192.168.0.1": (True, 1.0),
+                    "1.1.1.1": (True, 10.0),
+                    "8.8.8.8": (True, 12.0),
+                },
+            ),
+            patch.object(monitor_main, "nm_connectivity", return_value="full"),
+            patch.object(monitor_main, "bluetooth_powered", return_value=True),
+        ):
+            monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, store=bad_store)
+
+        bad_store.record_cycle_batch.assert_called_once()
+        entry = json.loads(Path(cfg.logging.events_path).read_text(encoding="utf-8").strip())
+        assert entry["event"] == "ping_cycle"
+
+
+def test_attach_syslog_mirror_forwards_non_ping_events_to_sqlite():
+    from router_monitor.storage import SqliteStore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        cfg = make_config(tmp_path)
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        with SqliteStore(tmp_path / "monitor.db") as store:
+            monitor_main._attach_syslog_mirror(jlog, store=store)
+            jlog.log_event("ping_cycle", router_ok=True)
+            jlog.log_event("router_down_confirmed", fail_count=3)
+
+            events = store.get_events()
+            assert len(events) == 1
+            assert events[0]["event"] == "router_down_confirmed"
+
+
+def test_build_quality_scheduler_returns_none_when_all_disabled():
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = make_config(Path(tmp))
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        assert monitor_main.build_quality_scheduler(cfg, None, jlog) is None
+
+
+def test_build_quality_scheduler_persists_dns_http_and_wan_ip():
+    from router_monitor.config import (
+        DnsQualityConfig,
+        HttpQualityConfig,
+        HttpTargetConfig,
+        QualityMonitorConfig,
+        WanIpQualityConfig,
+    )
+    from router_monitor.probes import ProbeResult
+    from router_monitor.storage import SqliteStore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        cfg = make_config(
+            tmp_path,
+            quality_monitor=QualityMonitorConfig(
+                dns=DnsQualityConfig(enabled=True, interval_seconds=60, external_servers=["1.1.1.1"]),
+                http=HttpQualityConfig(
+                    enabled=True,
+                    interval_seconds=60,
+                    targets=[
+                        HttpTargetConfig(name="Custom204", url="https://example.com/204", expected_status=[204]),
+                        HttpTargetConfig(name="Custom201", url="https://example.com/201", expected_status=[201]),
+                    ],
+                ),
+                wan_ip=WanIpQualityConfig(enabled=True, interval_seconds=600, v4_url="https://api.ipify.org", v6_url=""),
+            ),
+        )
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        router_sm, upstream_sm = _make_state_machines()
+        notifier = MagicMock()
+
+        dns_results = [
+            ProbeResult(probe_type="dns_router", target="192.168.0.1", ok=True, latency_ms=2.0),
+            ProbeResult(probe_type="dns_ext", target="1.1.1.1", ok=True, latency_ms=10.0),
+        ]
+
+        def fake_http_check(url, *, name=None, expected_status=(200, 204), timeout=5.0, probe_type="http"):
+            status = 204 if "204" in url else 200
+            return ProbeResult(
+                probe_type=probe_type,
+                target=name or url,
+                ok=status in expected_status,
+                latency_ms=25.0,
+                status_code=status,
+            )
+
+        with SqliteStore(tmp_path / "monitor.db") as store:
+            sched = monitor_main.build_quality_scheduler(cfg, store, jlog)
+            assert sched is not None
+            try:
+                with (
+                    patch.object(
+                        monitor_main,
+                        "ping_targets_parallel",
+                        return_value={"192.168.0.1": (True, 1.0), "1.1.1.1": (True, 10.0)},
+                    ),
+                    patch.object(monitor_main, "check_dns_targets", return_value=dns_results),
+                    patch.object(monitor_main, "http_check", side_effect=fake_http_check),
+                    patch.object(monitor_main, "check_wan_ips", return_value={4: ("203.0.113.10", None)}),
+                    patch.object(monitor_main, "bluetooth_powered", return_value=True),
+                ):
+                    monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, notifier=notifier, store=store, scheduler=sched)
+
+                samples = {(s["probe_type"], s["target"]): s for s in store.get_latest_samples()}
+                assert samples[("dns_router", "192.168.0.1")]["ok"] == 1
+                assert samples[("dns_ext", "1.1.1.1")]["ok"] == 1
+                assert samples[("http", "Custom204")]["ok"] == 1
+                assert samples[("http", "Custom201")]["ok"] == 0  # 200 not in [201]
+
+                wan_hist = store.get_wan_ip_history()
+                assert len(wan_hist) == 1
+                assert wan_hist[0]["ip_address"] == "203.0.113.10"
+
+                # Baseline WAN IP must NOT emit wan_ip_changed
+                events = [json.loads(line) for line in Path(cfg.logging.events_path).read_text(encoding="utf-8").splitlines()]
+                assert [e for e in events if e["event"] == "wan_ip_changed"] == []
+
+                # Subsequent WAN IP change DOES emit wan_ip_changed with no immediate notification
+                wan_task = sched.get_task("wan_ip")
+                assert wan_task is not None
+                wan_task.next_run = 0.0
+                with (
+                    patch.object(
+                        monitor_main,
+                        "ping_targets_parallel",
+                        return_value={"192.168.0.1": (True, 1.0), "1.1.1.1": (True, 10.0)},
+                    ),
+                    patch.object(monitor_main, "check_wan_ips", return_value={4: ("203.0.113.11", None)}),
+                    patch.object(monitor_main, "bluetooth_powered", return_value=True),
+                ):
+                    monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, notifier=notifier, store=store, scheduler=sched)
+            finally:
+                sched.close()
+
+        events = [json.loads(line) for line in Path(cfg.logging.events_path).read_text(encoding="utf-8").splitlines()]
+        wan_events = [e for e in events if e["event"] == "wan_ip_changed"]
+        assert len(wan_events) == 1
+        assert wan_events[0]["ip_address"] == "203.0.113.11"
+        assert wan_events[0]["previous_ip"] == "203.0.113.10"
+        notifier.send.assert_not_called()
+
+
+def test_run_cycle_quality_evaluator_alert_and_recover_without_reboot():
+    from router_monitor.config import IcmpQualityConfig, QualityMonitorConfig, QualityThresholdsConfig
+    from router_monitor.probes import ProbeResult
+    from router_monitor.quality import QualityEvaluator
+    from router_monitor.storage import SqliteStore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        cfg = make_config(
+            tmp_path,
+            ping_targets=PingTargets(router_lan_ip="192.168.0.1", external=["1.1.1.1"]),
+            quality_monitor=QualityMonitorConfig(
+                icmp=IcmpQualityConfig(count=4, interval_ms=200),
+                thresholds=QualityThresholdsConfig(consecutive_alert=2, consecutive_recover=2, packet_loss_warn_pct=20.0),
+            ),
+        )
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        router_sm, upstream_sm = _make_state_machines()
+        notify_msgs = []
+
+        with SqliteStore(tmp_path / "monitor.db") as store:
+            qeval = QualityEvaluator.from_config(
+                cfg, store=store, logger=jlog.as_logger_fn(), notifier=notify_msgs.append
+            )
+            bad_map = {
+                ("icmp_router", "192.168.0.1"): ProbeResult(
+                    probe_type="icmp_router", target="192.168.0.1", ok=True, latency_ms=1.0, loss_pct=0.0
+                ),
+                ("icmp_v4", "1.1.1.1"): ProbeResult(
+                    probe_type="icmp_v4", target="1.1.1.1", ok=True, latency_ms=15.0, loss_pct=50.0
+                ),
+            }
+            good_map = {
+                ("icmp_router", "192.168.0.1"): ProbeResult(
+                    probe_type="icmp_router", target="192.168.0.1", ok=True, latency_ms=1.0, loss_pct=0.0
+                ),
+                ("icmp_v4", "1.1.1.1"): ProbeResult(
+                    probe_type="icmp_v4", target="1.1.1.1", ok=True, latency_ms=10.0, loss_pct=0.0
+                ),
+            }
+
+            with (
+                patch.object(monitor_main, "ping_targets_detailed", side_effect=[bad_map, bad_map, good_map, good_map]),
+                patch.object(monitor_main, "bluetooth_powered", return_value=True),
+            ):
+                for _ in range(4):
+                    monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, store=store, quality_evaluator=qeval)
+
+            router_sm.perform_power_cycle.assert_not_called()
+            assert len(notify_msgs) == 2
+            assert len(store.get_open_incidents()) == 0
+            assert len(store.get_incidents()) == 1
+
+
+def test_run_cycle_suppresses_quality_alerts_during_outage():
+    from router_monitor.config import DnsQualityConfig, QualityMonitorConfig, QualityThresholdsConfig
+    from router_monitor.probes import ProbeResult
+    from router_monitor.quality import QualityEvaluator
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = make_config(
+            Path(tmp),
+            quality_monitor=QualityMonitorConfig(
+                dns=DnsQualityConfig(enabled=True, interval_seconds=60, external_servers=["1.1.1.1"]),
+                thresholds=QualityThresholdsConfig(consecutive_alert=1, consecutive_recover=1),
+            ),
+        )
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        router_sm, upstream_sm = _make_state_machines()
+        router_sm.state = RouterState.DOWN
+        notify_msgs = []
+        qeval = QualityEvaluator.from_config(cfg, logger=jlog.as_logger_fn(), notifier=notify_msgs.append)
+        sched = monitor_main.build_quality_scheduler(
+            cfg,
+            None,
+            jlog,
+            quality_evaluator=qeval,
+            suppress_fn=lambda: monitor_main._should_suppress_quality(router_sm, upstream_sm),
+        )
+        assert sched is not None
+        try:
+            with (
+                patch.object(
+                    monitor_main,
+                    "ping_targets_parallel",
+                    return_value={"192.168.0.1": (False, None), "1.1.1.1": (False, None)},
+                ),
+                patch.object(
+                    monitor_main,
+                    "check_dns_targets",
+                    return_value=[ProbeResult(probe_type="dns_ext", target="1.1.1.1", ok=False, error="timeout")],
+                ),
+                patch.object(monitor_main, "nm_connectivity", return_value="none"),
+                patch.object(monitor_main, "bluetooth_powered", return_value=True),
+            ):
+                monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, scheduler=sched, quality_evaluator=qeval)
+        finally:
+            sched.close()
+
+        assert notify_msgs == []
+
+
+def test_maybe_send_daily_report_includes_quality_stats_when_db_present():
+    from datetime import date, datetime, time as dtime, timedelta, timezone
+    from router_monitor.config import StorageConfig
+    from router_monitor.storage import SqliteStore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        db_path = tmp_path / "monitor.db"
+        cfg = make_config(tmp_path, storage=StorageConfig(enabled=True, sqlite_path=str(db_path)))
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        notifier = MagicMock()
+        notifier.send.return_value = True
+
+        jst = timezone(timedelta(hours=9))
+        ts_day = datetime(2026, 6, 20, 12, 0, tzinfo=jst).timestamp()
+        with SqliteStore(db_path) as store:
+            store.insert_probe_samples(
+                [{"ts": ts_day, "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": 1, "latency_ms": 14.0, "loss_pct": 0.0}]
+            )
+
+        ping_stats = {"total_cycles": 50, "router_false": 0, "external_false": 0}
+        monitor_main._maybe_send_daily_report(
+            cfg,
+            jlog,
+            notifier,
+            date(2026, 6, 20),
+            date(2026, 6, 21),
+            now_time=dtime(8, 0),
+            precomputed_ping_stats=ping_stats,
+        )
+        sent_msg = notifier.send.call_args[0][0]
+        assert "IPv4品質:" in sent_msg
+        assert "14.0ms" in sent_msg
+
+
+def test_run_cycle_survives_scheduler_failure():
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = make_config(Path(tmp))
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        router_sm, upstream_sm = _make_state_machines()
+        bad_sched = MagicMock()
+        bad_sched.run_due.side_effect = RuntimeError("scheduler boom")
+
+        with (
+            patch.object(
+                monitor_main,
+                "ping_targets_parallel",
+                return_value={"192.168.0.1": (True, 1.0), "1.1.1.1": (True, 10.0)},
+            ),
+            patch.object(monitor_main, "bluetooth_powered", return_value=True),
+        ):
+            monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, scheduler=bad_sched)
+
+        bad_sched.run_due.assert_called_once()
+        entry = json.loads(Path(cfg.logging.events_path).read_text(encoding="utf-8").strip())
+        assert entry["event"] == "ping_cycle"
+
+
 
 
 

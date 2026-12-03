@@ -1,9 +1,12 @@
 # secrets & local config
 .env
+.dashboard.env
 config.yaml
 
 # runtime data
 data/*.jsonl*
+data/*.db
+data/*.db-*
 data/.*.lock
 data/*.lock
 data/.router_state.json
@@ -11,6 +14,7 @@ data/.*.tmp
 
 # systemd generated & backup files created by setup.sh
 systemd/router-monitor.service
+systemd/router-monitor-dashboard.service
 systemd/*.bak
 
 # python

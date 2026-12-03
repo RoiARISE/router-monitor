@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Router Monitor</title>
+  <title>Network &amp; Router Monitor</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -12,7 +12,7 @@
   <div class="header-inner">
     <div class="logo">
       <span class="logo-icon">🔁</span>
-      <h1>Router Monitor</h1>
+      <h1>Network &amp; Router Monitor</h1>
     </div>
     <div class="header-right">
       <div class="status-meta">
@@ -50,6 +50,71 @@
 
   <div class="cards" id="cards">
     <!-- JS で生成 -->
+  </div>
+
+  <div class="section" id="section-quality">
+    <div class="section-header">
+      <div class="section-title">
+        <h2>🌐 回線品質 &amp; WAN IP</h2>
+        <span class="count-pill" id="quality-status-pill">--</span>
+      </div>
+    </div>
+    <div class="quality-empty hidden" id="quality-empty">データなし（品質監視データはまだ記録されていません）</div>
+    <div class="cards quality-cards" id="quality-cards"></div>
+    <div class="quality-bars" id="quality-bars"></div>
+  </div>
+
+  <div class="section" id="section-charts">
+    <div class="section-header">
+      <div class="section-title">
+        <h2>📈 回線品質推移</h2>
+      </div>
+      <div class="section-controls">
+        <div class="seg-group" role="group" aria-label="グラフ表示期間">
+          <button class="seg-btn" type="button" data-range="1h">1h</button>
+          <button class="seg-btn" type="button" data-range="6h">6h</button>
+          <button class="seg-btn active" type="button" data-range="24h">24h</button>
+          <button class="seg-btn" type="button" data-range="7d">7d</button>
+          <button class="seg-btn" type="button" data-range="30d">30d</button>
+        </div>
+      </div>
+    </div>
+    <div class="charts-grid" id="charts-grid">
+      <div class="chart-card" id="chart-rtt-wrap">
+        <div class="chart-header">
+          <span class="chart-title">RTT 応答時間 (ms)</span>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-swatch swatch-router"></span>ルーター</span>
+            <span class="legend-item"><span class="legend-swatch swatch-v4"></span>外部 IPv4</span>
+            <span class="legend-item"><span class="legend-swatch swatch-v6"></span>外部 IPv6</span>
+            <span class="legend-item"><span class="legend-swatch swatch-reboot"></span>再起動</span>
+          </div>
+        </div>
+        <div class="chart-svg-host" id="chart-rtt"></div>
+      </div>
+      <div class="chart-card" id="chart-loss-wrap">
+        <div class="chart-header">
+          <span class="chart-title">パケットロス率 (%)</span>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-swatch swatch-router"></span>ルーター</span>
+            <span class="legend-item"><span class="legend-swatch swatch-v4"></span>外部 IPv4</span>
+            <span class="legend-item"><span class="legend-swatch swatch-v6"></span>外部 IPv6</span>
+          </div>
+        </div>
+        <div class="chart-svg-host" id="chart-loss"></div>
+      </div>
+      <div class="chart-card" id="chart-dns-http-wrap">
+        <div class="chart-header">
+          <span class="chart-title">DNS &amp; HTTP 応答時間 (ms)</span>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-swatch swatch-dns-router"></span>ルーター DNS</span>
+            <span class="legend-item"><span class="legend-swatch swatch-dns-ext"></span>外部 DNS</span>
+            <span class="legend-item"><span class="legend-swatch swatch-http"></span>HTTP</span>
+          </div>
+        </div>
+        <div class="chart-svg-host" id="chart-dns-http"></div>
+      </div>
+    </div>
   </div>
 
   <div class="section" id="section-events">
@@ -114,6 +179,44 @@
         </thead>
         <tbody id="reboots-body">
           <tr><td colspan="4" class="empty">読み込み中...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="section" id="section-incidents">
+    <div class="section-header">
+      <div class="section-title">
+        <h2>🚨 品質インシデント</h2>
+        <span class="count-pill" id="incidents-count">--</span>
+      </div>
+    </div>
+    <div class="tbl-wrap tbl-wrap-incidents">
+      <table id="incidents-table">
+        <thead>
+          <tr><th>発生時刻</th><th>復旧時刻</th><th>種別</th><th>対象</th><th>最大値</th><th>概要</th></tr>
+        </thead>
+        <tbody id="incidents-body">
+          <tr><td colspan="6" class="empty">読み込み中...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="section" id="section-wan-ip">
+    <div class="section-header">
+      <div class="section-title">
+        <h2>🌍 WAN IP 変更履歴</h2>
+        <span class="count-pill" id="wan-ip-count">--</span>
+      </div>
+    </div>
+    <div class="tbl-wrap tbl-wrap-wan">
+      <table id="wan-ip-table">
+        <thead>
+          <tr><th>検知時刻</th><th>種別</th><th>IP アドレス</th><th>前回 IP</th><th>取得元</th></tr>
+        </thead>
+        <tbody id="wan-ip-body">
+          <tr><td colspan="5" class="empty">読み込み中...</td></tr>
         </tbody>
       </table>
     </div>

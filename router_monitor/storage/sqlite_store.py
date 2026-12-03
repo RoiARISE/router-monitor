@@ -1,0 +1,430 @@
+"""SQLite ストレージ層（標準ライブラリのみ）。
+
+systemd の ProtectSystem=strict 下の読み取り専用プロセス (dashboard) でも動くよう
+WAL は使わず journal_mode=DELETE を使用する。読み取りは mode=ro URI で開く。
+"""
+
+import dataclasses
+import json
+import math
+import os
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from urllib.parse import quote
+
+SCHEMA_VERSION = 1
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS probe_samples(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts REAL NOT NULL, ts_iso TEXT NOT NULL,
+  probe_type TEXT NOT NULL, target TEXT NOT NULL, ok INTEGER NOT NULL,
+  latency_ms REAL, rtt_min_ms REAL, rtt_max_ms REAL, jitter_ms REAL,
+  loss_pct REAL, status_code INTEGER, error TEXT);
+CREATE INDEX IF NOT EXISTS idx_probe_samples_type_ts ON probe_samples(probe_type, ts);
+CREATE INDEX IF NOT EXISTS idx_probe_samples_ts ON probe_samples(ts);
+CREATE TABLE IF NOT EXISTS hourly_rollups(
+  bucket_ts INTEGER NOT NULL, probe_type TEXT NOT NULL, target TEXT NOT NULL,
+  samples INTEGER NOT NULL, ok_count INTEGER NOT NULL,
+  avg_latency_ms REAL, p95_latency_ms REAL, max_latency_ms REAL,
+  avg_loss_pct REAL, avg_jitter_ms REAL,
+  PRIMARY KEY (bucket_ts, probe_type, target));
+CREATE TABLE IF NOT EXISTS daily_rollups(
+  day TEXT NOT NULL, probe_type TEXT NOT NULL, target TEXT NOT NULL,
+  samples INTEGER NOT NULL, ok_count INTEGER NOT NULL,
+  avg_latency_ms REAL, p95_latency_ms REAL, max_latency_ms REAL,
+  avg_loss_pct REAL, avg_jitter_ms REAL,
+  PRIMARY KEY (day, probe_type, target));
+CREATE TABLE IF NOT EXISTS incidents(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  started_at REAL NOT NULL, started_at_iso TEXT NOT NULL,
+  resolved_at REAL, resolved_at_iso TEXT,
+  kind TEXT NOT NULL, target TEXT NOT NULL, severity TEXT NOT NULL,
+  peak_value REAL, summary TEXT);
+CREATE TABLE IF NOT EXISTS wan_ip_history(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  detected_at REAL NOT NULL, detected_at_iso TEXT NOT NULL,
+  ip_version INTEGER NOT NULL, ip_address TEXT NOT NULL,
+  previous_ip TEXT, source TEXT);
+CREATE TABLE IF NOT EXISTS reboots(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts REAL NOT NULL, ts_iso TEXT NOT NULL,
+  attempt INTEGER, off_duration_seconds INTEGER, reason TEXT, extra_json TEXT);
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts REAL NOT NULL, ts_iso TEXT NOT NULL,
+  event TEXT NOT NULL, fields_json TEXT);
+"""
+
+_SAMPLE_COLS = (
+    "ts", "ts_iso", "probe_type", "target", "ok", "latency_ms", "rtt_min_ms",
+    "rtt_max_ms", "jitter_ms", "loss_pct", "status_code", "error",
+)
+_ROLLUP_COLS = (
+    "samples", "ok_count", "avg_latency_ms", "p95_latency_ms", "max_latency_ms",
+    "avg_loss_pct", "avg_jitter_ms",
+)
+
+
+_UPSERT_SET = ",".join(f"{c}=excluded.{c}" for c in _ROLLUP_COLS)
+
+
+def iso_from_ts(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().isoformat()
+
+
+def _as_dict(obj: Any) -> Dict[str, Any]:
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return dataclasses.asdict(obj)
+    return {k: getattr(obj, k) for k in _SAMPLE_COLS if hasattr(obj, k)}
+
+
+def _sample_row(obj: Any) -> Tuple[Any, ...]:
+    d = _as_dict(obj)
+    for req in ("ts", "probe_type", "target", "ok"):
+        if d.get(req) is None:
+            raise ValueError(f"probe sample missing required field: {req}")
+    ts = float(d["ts"])
+    d["ts"] = ts
+    if not d.get("ts_iso"):
+        d["ts_iso"] = iso_from_ts(ts)
+    d["ok"] = 1 if d["ok"] else 0
+    return tuple(d.get(c) for c in _SAMPLE_COLS)
+
+
+def _p95(values: List[float]) -> Optional[float]:
+    """Nearest-rank 95th percentile."""
+    if not values:
+        return None
+    s = sorted(values)
+    return s[max(0, math.ceil(0.95 * len(s)) - 1)]
+
+
+def _mean(values: List[float]) -> Optional[float]:
+    return sum(values) / len(values) if values else None
+
+
+def _aggregate(rows: List[Tuple[Any, ...]]) -> Tuple[Any, ...]:
+    """rows: (ok, latency_ms, loss_pct, jitter_ms) -> rollup stat columns."""
+    lat = [r[1] for r in rows if r[0] and r[1] is not None]
+    loss = [r[2] for r in rows if r[2] is not None]
+    jit = [r[3] for r in rows if r[3] is not None]
+    return (
+        len(rows), sum(1 for r in rows if r[0]), _mean(lat), _p95(lat),
+        max(lat) if lat else None, _mean(loss), _mean(jit),
+    )
+
+
+class SqliteStore:
+    def __init__(self, path: Union[str, Path], read_only: bool = False):
+        self.path = Path(path)
+        self.read_only = read_only
+        self._lock = threading.RLock()
+        self._closed = False
+        if read_only:
+            uri = "file:" + quote(str(self.path.absolute())) + "?mode=ro"
+            self._conn = sqlite3.connect(
+                uri, uri=True, timeout=5.0,
+                check_same_thread=False,
+            )
+            self._conn.execute("PRAGMA busy_timeout=5000")
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if not self.path.exists():
+                fd = os.open(str(self.path), os.O_CREAT | os.O_WRONLY, 0o600)
+                os.close(fd)
+                try:
+                    os.chmod(self.path, 0o600)
+                except OSError:
+                    pass
+            self._conn = sqlite3.connect(
+                str(self.path), timeout=5.0, check_same_thread=False,
+                isolation_level=None,
+            )
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA journal_mode=DELETE")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._init_schema()
+        self._conn.row_factory = sqlite3.Row
+
+    # ---- lifecycle ----
+    def _init_schema(self) -> None:
+        with self._lock:
+            ver = self._conn.execute("PRAGMA user_version").fetchone()[0]
+            if ver > SCHEMA_VERSION:
+                raise RuntimeError(f"database schema {ver} is newer than supported {SCHEMA_VERSION}")
+            self._conn.executescript(_SCHEMA)
+            if ver < SCHEMA_VERSION:
+                self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._conn.close()
+
+    def __enter__(self) -> "SqliteStore":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        return self._conn
+
+    def schema_version(self) -> int:
+        with self._lock:
+            return self._conn.execute("PRAGMA user_version").fetchone()[0]
+
+    def _write(self) -> None:
+        if self.read_only:
+            raise RuntimeError("store opened read-only")
+
+    def _query(self, sql: str, params: Iterable[Any] = ()) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, tuple(params)).fetchall()]
+
+    # ---- inserts ----
+    def _insert_samples(self, samples: Iterable[Any]) -> int:
+        rows = [_sample_row(s) for s in samples]
+        if rows:
+            self._conn.executemany(
+                f"INSERT INTO probe_samples({','.join(_SAMPLE_COLS)}) "
+                f"VALUES ({','.join('?' * len(_SAMPLE_COLS))})", rows)
+        return len(rows)
+
+    @staticmethod
+    def _event_row(ev: Any) -> Tuple[Any, ...]:
+        d = _as_dict(ev)
+        ts = float(d["ts"])
+        fields = d.get("fields")
+        if fields is None:
+            fields = {k: v for k, v in d.items() if k not in ("ts", "ts_iso", "event")}
+        return (ts, d.get("ts_iso") or iso_from_ts(ts), d["event"],
+                json.dumps(fields, ensure_ascii=False, default=str) if fields else None)
+
+    @staticmethod
+    def _reboot_row(rb: Any) -> Tuple[Any, ...]:
+        d = _as_dict(rb)
+        ts = float(d["ts"])
+        extra = d.get("extra")
+        if extra is None:
+            extra = d.get("extra_json")
+        if extra is not None and not isinstance(extra, str):
+            extra = json.dumps(extra, ensure_ascii=False, default=str)
+        return (ts, d.get("ts_iso") or iso_from_ts(ts), d.get("attempt"),
+                d.get("off_duration_seconds"), d.get("reason"), extra)
+
+    def _insert_events(self, events: Iterable[Any]) -> int:
+        rows = [self._event_row(e) for e in events]
+        if rows:
+            self._conn.executemany(
+                "INSERT INTO events(ts, ts_iso, event, fields_json) VALUES (?,?,?,?)", rows)
+        return len(rows)
+
+    def _insert_reboots(self, reboots: Iterable[Any]) -> int:
+        rows = [self._reboot_row(r) for r in reboots]
+        if rows:
+            self._conn.executemany(
+                "INSERT INTO reboots(ts, ts_iso, attempt, off_duration_seconds, reason, extra_json) "
+                "VALUES (?,?,?,?,?,?)", rows)
+        return len(rows)
+
+    def _transaction(self, fn: Any) -> Any:
+        self._write()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = fn()
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
+            return result
+
+    def insert_probe_samples(self, samples: Iterable[Any]) -> int:
+        samples = list(samples)
+        return self._transaction(lambda: self._insert_samples(samples))
+
+    def record_cycle_batch(self, samples: Iterable[Any] = (), events: Iterable[Any] = (),
+                           reboots: Iterable[Any] = ()) -> Dict[str, int]:
+        """events: dict with ts, event and either 'fields' or extra keys.
+        reboots: dict with ts, attempt, off_duration_seconds, reason, extra."""
+        samples, events, reboots = list(samples), list(events), list(reboots)
+        def run() -> Dict[str, int]:
+            return {"samples": self._insert_samples(samples),
+                    "events": self._insert_events(events),
+                    "reboots": self._insert_reboots(reboots)}
+        return self._transaction(run)
+
+    # ---- incidents ----
+    def open_incident(self, kind: str, target: str, severity: str,
+                      started_at: Optional[float] = None, peak_value: Optional[float] = None,
+                      summary: Optional[str] = None) -> int:
+        import time
+        ts = time.time() if started_at is None else float(started_at)
+        def run() -> int:
+            cur = self._conn.execute(
+                "INSERT INTO incidents(started_at, started_at_iso, kind, target, severity, "
+                "peak_value, summary) VALUES (?,?,?,?,?,?,?)",
+                (ts, iso_from_ts(ts), kind, target, severity, peak_value, summary))
+            return int(cur.lastrowid or 0)
+        return self._transaction(run)
+
+    def resolve_incident(self, incident_id: int, resolved_at: Optional[float] = None,
+                         summary: Optional[str] = None,
+                         peak_value: Optional[float] = None) -> bool:
+        import time
+        ts = time.time() if resolved_at is None else float(resolved_at)
+        def run() -> bool:
+            cur = self._conn.execute(
+                "UPDATE incidents SET resolved_at=?, resolved_at_iso=?, "
+                "summary=COALESCE(?, summary), "
+                "peak_value=CASE WHEN ? IS NULL THEN peak_value "
+                "WHEN peak_value IS NULL OR ? > peak_value THEN ? ELSE peak_value END "
+                "WHERE id=? AND resolved_at IS NULL",
+                (ts, iso_from_ts(ts), summary, peak_value, peak_value, peak_value, incident_id))
+            return cur.rowcount > 0
+        return self._transaction(run)
+
+    def update_incident_peak(self, incident_id: int, peak_value: float,
+                             summary: Optional[str] = None) -> bool:
+        """Raise peak_value if larger than the stored one."""
+        def run() -> bool:
+            cur = self._conn.execute(
+                "UPDATE incidents SET peak_value=CASE WHEN peak_value IS NULL OR ? > peak_value "
+                "THEN ? ELSE peak_value END, summary=COALESCE(?, summary) WHERE id=?",
+                (peak_value, peak_value, summary, incident_id))
+            return cur.rowcount > 0
+        return self._transaction(run)
+
+    def get_open_incidents(self) -> List[Dict[str, Any]]:
+        return self._query("SELECT * FROM incidents WHERE resolved_at IS NULL ORDER BY started_at DESC, id DESC")
+
+    def get_incidents(self, limit: int = 50) -> List[Dict[str, Any]]:
+        return self._query("SELECT * FROM incidents ORDER BY started_at DESC, id DESC LIMIT ?", (limit,))
+
+    # ---- WAN IP ----
+    def record_wan_ip(self, ip_version: int, ip_address: str, source: Optional[str] = None,
+                      ts: Optional[float] = None) -> bool:
+        import time
+        t = time.time() if ts is None else float(ts)
+        def run() -> bool:
+            row = self._conn.execute(
+                "SELECT ip_address FROM wan_ip_history WHERE ip_version=? "
+                "ORDER BY id DESC LIMIT 1", (ip_version,)).fetchone()
+            if row is not None and row[0] == ip_address:
+                return False
+            self._conn.execute(
+                "INSERT INTO wan_ip_history(detected_at, detected_at_iso, ip_version, "
+                "ip_address, previous_ip, source) VALUES (?,?,?,?,?,?)",
+                (t, iso_from_ts(t), ip_version, ip_address,
+                 row[0] if row is not None else None, source))
+            return True
+        return self._transaction(run)
+
+    def get_latest_wan_ips(self) -> Dict[int, Dict[str, Any]]:
+        out: Dict[int, Dict[str, Any]] = {}
+        for r in self._query(
+                "SELECT * FROM wan_ip_history WHERE id IN "
+                "(SELECT MAX(id) FROM wan_ip_history GROUP BY ip_version)"):
+            out[r["ip_version"]] = r
+        return out
+
+    def get_wan_ip_history(self, limit: int = 20) -> List[Dict[str, Any]]:
+        return self._query("SELECT * FROM wan_ip_history ORDER BY id DESC LIMIT ?", (limit,))
+
+    # ---- rollups ----
+    def compute_hourly_rollups(self, since_ts: Optional[float] = None) -> int:
+        """Recompute hourly buckets (UTC-aligned epoch hours) from raw samples; returns bucket count."""
+        start = 0 if since_ts is None else int(since_ts // 3600) * 3600
+        def run() -> int:
+            groups: Dict[Tuple[int, str, str], List[Tuple[Any, ...]]] = {}
+            for r in self._conn.execute(
+                    "SELECT ts, probe_type, target, ok, latency_ms, loss_pct, jitter_ms "
+                    "FROM probe_samples WHERE ts >= ?", (start,)):
+                groups.setdefault((int(r[0] // 3600) * 3600, r[1], r[2]), []).append(tuple(r[3:]))
+            for key, rows in groups.items():
+                self._conn.execute(
+                    f"INSERT INTO hourly_rollups(bucket_ts, probe_type, target, "
+                    f"{','.join(_ROLLUP_COLS)}) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                    f"ON CONFLICT DO UPDATE SET {_UPSERT_SET} WHERE excluded.samples >= samples",
+                    key + _aggregate(rows))
+            return len(groups)
+        return self._transaction(run)
+
+    def compute_daily_rollups(self, since_day: Optional[str] = None) -> int:
+        """Recompute daily rollups (UTC dates 'YYYY-MM-DD') from raw samples."""
+        start = 0.0
+        if since_day:
+            start = datetime.strptime(since_day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+        def run() -> int:
+            groups: Dict[Tuple[str, str, str], List[Tuple[Any, ...]]] = {}
+            for r in self._conn.execute(
+                    "SELECT ts, probe_type, target, ok, latency_ms, loss_pct, jitter_ms "
+                    "FROM probe_samples WHERE ts >= ?", (start,)):
+                day = datetime.fromtimestamp(r[0], tz=timezone.utc).strftime("%Y-%m-%d")
+                groups.setdefault((day, r[1], r[2]), []).append(tuple(r[3:]))
+            for key, rows in groups.items():
+                self._conn.execute(
+                    f"INSERT INTO daily_rollups(day, probe_type, target, "
+                    f"{','.join(_ROLLUP_COLS)}) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                    f"ON CONFLICT DO UPDATE SET {_UPSERT_SET} WHERE excluded.samples >= samples",
+                    key + _aggregate(rows))
+            return len(groups)
+        return self._transaction(run)
+
+    def purge_old_samples(self, retention_days: int, now_ts: Optional[float] = None,
+                          vacuum: bool = True) -> int:
+        """Roll up, then delete raw samples older than retention_days. Returns deleted rows."""
+        import time
+        now = time.time() if now_ts is None else now_ts
+        cutoff = now - retention_days * 86400
+        self._write()
+        with self._lock:
+            old = self._conn.execute("SELECT MIN(ts) FROM probe_samples").fetchone()[0]
+            if old is None or old >= cutoff:
+                return 0
+            # preserve aggregates of data about to disappear
+            self.compute_hourly_rollups(old)
+            self.compute_daily_rollups(
+                datetime.fromtimestamp(old, tz=timezone.utc).strftime("%Y-%m-%d"))
+            n = self._transaction(lambda: self._conn.execute(
+                "DELETE FROM probe_samples WHERE ts < ?", (cutoff,)).rowcount)
+            if vacuum and n:
+                try:
+                    self._conn.execute("VACUUM")
+                except sqlite3.Error:
+                    pass
+            return int(n)
+
+    # ---- queries ----
+    def get_latest_samples(self) -> List[Dict[str, Any]]:
+        """Most recent sample per (probe_type, target)."""
+        return self._query(
+            "SELECT * FROM probe_samples WHERE id IN "
+            "(SELECT MAX(id) FROM probe_samples GROUP BY probe_type, target) "
+            "ORDER BY probe_type, target")
+
+    def get_timeseries(self, probe_type: str, since_ts: float, until_ts: Optional[float] = None,
+                       use_rollups: bool = False) -> List[Dict[str, Any]]:
+        until = float("inf") if until_ts is None else until_ts
+        if use_rollups:
+            return self._query(
+                "SELECT * FROM hourly_rollups WHERE probe_type=? AND bucket_ts>=? AND bucket_ts<=? "
+                "ORDER BY bucket_ts, target", (probe_type, since_ts, until))
+        return self._query(
+            "SELECT * FROM probe_samples WHERE probe_type=? AND ts>=? AND ts<=? ORDER BY ts, id",
+            (probe_type, since_ts, until))
+
+    def get_reboots(self, limit: int = 200) -> List[Dict[str, Any]]:
+        return self._query("SELECT * FROM reboots ORDER BY ts DESC, id DESC LIMIT ?", (limit,))
+
+    def get_events(self, limit: int = 200) -> List[Dict[str, Any]]:
+        return self._query("SELECT * FROM events ORDER BY ts DESC, id DESC LIMIT ?", (limit,))

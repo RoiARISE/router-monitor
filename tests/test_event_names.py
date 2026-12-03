@@ -42,6 +42,9 @@ def test_event_name_includes_notify_and_phase2_phase3_events():
         "daily_report_error",
         "cycle_error",
         "reboot",
+        "quality_degraded",
+        "quality_recovered",
+        "wan_ip_changed",
     }
     enum_values = {member.value for member in EventName}
     assert required.issubset(enum_values)

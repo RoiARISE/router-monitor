@@ -1,0 +1,46 @@
+[Unit]
+Description=Router Monitor Web Dashboard
+After=network-online.target router-monitor.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# ========================================================================
+# 以下のパス・ユーザー名を自分の環境に合わせて書き換えてください。
+# 認証情報と許可ホスト名は .dashboard.env (chmod 600) に記述します。
+# ========================================================================
+
+WorkingDirectory=/path/to/router-monitor
+EnvironmentFile=/path/to/router-monitor/.dashboard.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/path/to/router-monitor/.venv/bin/python3 /path/to/router-monitor/dashboard.py \
+    --host 127.0.0.1 \
+    --port 8088 \
+    --config /path/to/router-monitor/config.yaml \
+    --env /dev/null
+
+Restart=always
+RestartSec=10
+
+User=your_user
+Group=your_user
+
+# Hardening: ダッシュボードはログ・SQLite DB の読み取り専用（書き込み・秘密鍵・root権限は不要）
+# SQLite は journal_mode=DELETE + ?mode=ro で開くため ReadWritePaths なしで動作する
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+# 監視本体用の秘密鍵 (.env) をダッシュボードプロセスから完全に遮断する
+InaccessiblePaths=/path/to/router-monitor/.env
+
+[Install]
+WantedBy=multi-user.target

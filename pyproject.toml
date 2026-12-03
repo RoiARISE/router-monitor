@@ -23,6 +23,7 @@ router-monitor = "main:main"
 router-monitor-query = "query:main"
 router-monitor-dashboard = "dashboard:main"
 router-monitor-check = "check_env:main"
+router-monitor-migrate = "router_monitor.storage.migrate_jsonl:main"
 
 [tool.setuptools.packages.find]
 include = ["router_monitor*"]

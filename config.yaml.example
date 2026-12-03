@@ -50,3 +50,51 @@ arp:
   # 影響を与えることは決してありません（デバイスが正当な理由でARPリクエストに応答しない場合があります）。
   enabled: false
   interface: "eth0"
+
+storage:
+  enabled: true
+  sqlite_path: "data/monitor.db"  # SQLite (journal_mode=DELETE) による品質メトリクス・インシデント保存先
+  raw_retention_days: 30          # 生サンプル (probe_samples) の保持日数（長期分は時間/日次ロールアップで保持）
+  keep_jsonl_mirror: true         # events.jsonl / state_events.jsonl / reboots.jsonl への併記を維持
+
+quality_monitor:
+  # 回線品質監視はオプトインです（自動再起動トリガーは従来の ICMP 疎通断のみに厳格限定）。
+  icmp:
+    count: 1                      # 1サイクルの ICMP 送信回数（3〜5 にするとパケロス・ジッターを計測）
+    interval_ms: 200              # パケット送信間隔 (ms, 200〜5000)
+    external_v6: []               # IPv6 監視対象（例: ["2606:4700:4700::1111", "2001:4860:4860::8888"]）
+  dns:
+    enabled: false                # true でルーター DNS vs 外部 DNS 解決監視を有効化
+    interval_seconds: 60
+    query_domain: "example.com"
+    check_router_dns: true        # router_lan_ip:53 を自動チェック
+    external_servers:
+      - "1.1.1.1"
+      - "8.8.8.8"
+    timeout_seconds: 2
+  http:
+    enabled: false                # true で HTTP/HTTPS L7 到達性監視を有効化（有効時は targets が1件以上必須）
+    interval_seconds: 60
+    timeout_seconds: 5
+    targets: []
+    #   - name: "Cloudflare"
+    #     url: "https://1.1.1.1/cdn-cgi/trace"
+    #     expected_status: [200]
+    #   - name: "Google 204"
+    #     url: "https://clients3.google.com/generate_204"
+    #     expected_status: [204]
+  wan_ip:
+    enabled: false                # true で WAN グローバル IP 変化検知を有効化（DB記録＋日次レポートのみ、即時通知なし）
+    interval_seconds: 600         # 10分おき
+    v4_url: "https://api.ipify.org"
+    v6_url: ""                    # 例: "https://api6.ipify.org"
+    timeout_seconds: 5
+  thresholds:
+    consecutive_alert: 3          # 連続異常回数（ヒステリシス）
+    consecutive_recover: 3        # 復旧通知に必要な連続正常回数
+    router_rtt_warn_ms: 30.0
+    external_rtt_warn_ms: 100.0
+    jitter_warn_ms: 30.0
+    packet_loss_warn_pct: 20.0
+    dns_warn_ms: 200.0
+    http_warn_ms: 2000.0
