@@ -373,6 +373,77 @@ def test_quality_cards_polyline_and_xss_safe_dom_rendering() -> None:
     }});
     assert.strictEqual(wanCount.textContent, '1件');
     assert.strictEqual(wanBody.children[0].children[2].textContent, '203.0.113.2');
+    assert.strictEqual(wanBody.children[0].children[2].className, 'mono-v4');
+    assert.strictEqual(wanBody.children[0].children[2].attributes['data-label'], 'IP');
+    """
+    proc = _run_node(script)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_chart_axis_hover_and_mobile_card_attributes() -> None:
+    script = f"""
+    const assert = require('assert');
+    const app = require({json.dumps(str(APP_JS_PATH))});
+
+    // fmtAxisTime 3-tier ranges
+    const ts = Date.UTC(2026, 11, 3, 10, 30, 0) / 1000;
+    assert.match(app.fmtAxisTime(ts, 3600), /^\\d{{2}}:\\d{{2}}$/);
+    assert.match(app.fmtAxisTime(ts, 3 * 86400), /^\\d{{2}}\\/\\d{{2}} \\d{{2}}:\\d{{2}}$/);
+    assert.match(app.fmtAxisTime(ts, 10 * 86400), /^\\d{{2}}\\/\\d{{2}}$/);
+
+    // getIncidentKindLabel safe lookup (incl. prototype keys)
+    assert.strictEqual(app.getIncidentKindLabel('dns_ext_fail'), '外部 DNS 異常');
+    assert.strictEqual(app.getIncidentKindLabel('constructor'), 'constructor');
+
+    // findNearestPoint
+    const pts = [
+      {{ ts: 1000, latency_ms: 10.5 }},
+      {{ ts: 1060, latency_ms: null }},
+      {{ ts: 1120, latency_ms: 25.0 }},
+    ];
+    assert.strictEqual(app.findNearestPoint(pts, 'latency_ms', 1100, 100).latency_ms, 25.0);
+    assert.strictEqual(app.findNearestPoint(pts, 'latency_ms', 5000, 100), null);
+
+    // renderSvgChart interactive hover readout (CSP-safe: no .style.*)
+    function makeEl(tag) {{
+      const handlers = {{}};
+      return {{
+        tagName: tag,
+        children: [],
+        attributes: {{}},
+        className: '',
+        _text: '',
+        _handlers: handlers,
+        set textContent(v) {{ this._text = String(v); }},
+        get textContent() {{ return this._text; }},
+        get firstChild() {{ return this.children[0] || null; }},
+        removeChild(c) {{ this.children = this.children.filter(x => x !== c); }},
+        appendChild(c) {{ this.children.push(c); return c; }},
+        setAttribute(k, v) {{ this.attributes[k] = v; }},
+        addEventListener(ev, fn) {{ handlers[ev] = fn; }},
+        getBoundingClientRect() {{ return {{ left: 0, width: 600 }}; }},
+      }};
+    }}
+    global.document = {{
+      createElement: tag => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+    }};
+    const host = makeEl('div');
+    app.renderSvgChart(
+      host,
+      [{{ label: '外部 IPv4', cssClass: 'series-v4', dotClass: 'dot-v4', points: [{{ ts: 1700000000, latency_ms: 12.3 }}, {{ ts: 1700003600, latency_ms: 24.6 }}] }}],
+      {{ valueKey: 'latency_ms', unit: 'ms', yMin: 0 }}
+    );
+    const svg = host.children[0];
+    const readout = host.children[1];
+    assert.strictEqual(readout.className, 'chart-readout');
+    const hit = svg.children.find(c => c.attributes.class === 'chart-hit-area');
+    assert.ok(hit && typeof hit._handlers.pointermove === 'function');
+    hit._handlers.pointermove({{ clientX: 580 }});
+    assert.strictEqual(readout.className, 'chart-readout active');
+    assert.ok(readout.textContent.includes('外部 IPv4: 24.6ms'));
+    hit._handlers.pointerleave();
+    assert.strictEqual(readout.className, 'chart-readout');
     """
     proc = _run_node(script)
     assert proc.returncode == 0, proc.stderr
