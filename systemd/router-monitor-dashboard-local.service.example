@@ -1,0 +1,46 @@
+[Unit]
+Description=Router Monitor Web Dashboard (Localhost Only / No Auth)
+After=network-online.target router-monitor.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# ========================================================================
+# ローカルブラウザ直アクセス専用 (http://localhost:8088 / 無認証)
+# ※ Tailscale Serve や Cloudflare Tunnel などの外部プロキシは
+#    絶対にこのポート (8088) に向けないでください（外部用は 8089 を使用）。
+# 以下のパス・ユーザー名を自分の環境に合わせて書き換えてください。
+# ========================================================================
+
+WorkingDirectory=/path/to/router-monitor
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/path/to/router-monitor/.venv/bin/python3 /path/to/router-monitor/dashboard.py \
+    --host 127.0.0.1 \
+    --port 8088 \
+    --config /path/to/router-monitor/config.yaml \
+    --env /dev/null
+
+Restart=always
+RestartSec=10
+
+User=your_user
+Group=your_user
+
+# Hardening: ログの読み取り専用（書き込み・秘密鍵・外部認証ファイル・root権限は不要）
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+# 秘密鍵 (.env) および外部ダッシュボード用認証情報 (.dashboard.env) を完全遮断する
+InaccessiblePaths=-/path/to/router-monitor/.env -/path/to/router-monitor/.dashboard.env
+
+[Install]
+WantedBy=multi-user.target

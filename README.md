@@ -410,6 +410,81 @@ DASHBOARD_BASIC_AUTH=admin:password .venv/bin/python3 dashboard.py --host 0.0.0.
 - 再起動履歴：日時・試行回数・OFF 時間・理由の一覧（内部スクロール・高さ切替・モバイル対応）
 - 自動更新：自動リフレッシュ（手動更新・一時停止・非表示タブ時の自動停止に対応）
 
+#### ダッシュボードの常時起動・外部ネットワークからの安全なアクセス（ポート分離構成）
+
+`dashboard.py` は Python 標準ライブラリの平文 HTTP サーバーであるため、ルーターのポート開放で直接公開せず、**Tailscale Serve** や **Cloudflare Tunnel + Cloudflare Access** などの暗号化経路から `127.0.0.1` へ中継する構成を推奨します。
+
+ローカル直アクセスだけパスワード不要にしたい場合は、外部プロキシ（`127.0.0.1` から転送してくる）と混ざらないよう、以下のように **ポートを 2 つに物理分離** します。
+
+| サービス | 待受アドレス | 用途 | 認証・Host 制限 |
+|---|---|---|---|
+| `router-monitor-dashboard-local` | `127.0.0.1:8088` | ローカルブラウザ直アクセス専用 | 無認証・`localhost` / `127.0.0.1` のみ許可（`.env` / `.dashboard.env` を遮断） |
+| `router-monitor-dashboard` | `127.0.0.1:8089` | 外部リバースプロキシ専用（Tailscale / Cloudflare） | `DASHBOARD_BASIC_AUTH` 必須・`DASHBOARD_ALLOWED_HOSTS` で許可ホスト限定（`.env` を遮断） |
+
+> [!WARNING]
+> **外部プロキシの転送先は必ず `127.0.0.1:8089`（認証あり）に向けてください。** ローカル専用ポート（`8088`）には絶対に向けないでください。
+
+##### 1. 外部用環境ファイル（`.dashboard.env`）の準備
+```bash
+cd ~/router_reboot_system/router-monitor
+cp .dashboard.env.example .dashboard.env
+chmod 600 .dashboard.env
+nano .dashboard.env
+```
+
+`DASHBOARD_ALLOWED_HOSTS`（カンマ区切りで複数指定可）と `DASHBOARD_BASIC_AUTH`（`user:pass` 形式、強力なランダムパスワード推奨）を設定します。
+```ini
+DASHBOARD_ALLOWED_HOSTS=your-host.your-tailnet.ts.net,router.example.com
+DASHBOARD_BASIC_AUTH=admin:change-me-to-a-long-random-password
+```
+
+##### 2. systemd サービスの登録・起動
+テンプレートから実環境用のユニットを作成し、パスと `User` / `Group` を環境に合わせて編集してから登録します（いずれも `ProtectSystem=strict` による完全読み取り専用・`.env` 遮断のサンドボックス設定済み）。
+
+```bash
+cp systemd/router-monitor-dashboard.service.example systemd/router-monitor-dashboard.service
+cp systemd/router-monitor-dashboard-local.service.example systemd/router-monitor-dashboard-local.service
+# 各ファイルの WorkingDirectory / EnvironmentFile / ExecStart / User / Group / InaccessiblePaths を環境に合わせて編集
+
+sudo cp systemd/router-monitor-dashboard.service /etc/systemd/system/
+sudo cp systemd/router-monitor-dashboard-local.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now router-monitor-dashboard router-monitor-dashboard-local
+```
+
+起動確認（`8088` が `200`、`8089` が `401` になれば正常）：
+```bash
+curl -s -o /dev/null -w "8088 (local): %{http_code}\n" http://localhost:8088/api/summary
+curl -s -o /dev/null -w "8089 (external): %{http_code}\n" http://localhost:8089/api/summary
+```
+
+##### 3. Tailscale Serve で外部公開する（Tailnet 内限定 HTTPS）
+Tailscale 管理画面（Admin Console → DNS）で **MagicDNS** と **HTTPS Certificates** を有効にしたうえで実行します。
+
+```bash
+sudo tailscale serve --bg 8089
+tailscale serve status
+```
+
+- Tailscale 接続端末から `https://<ホスト名>.<tailnet>.ts.net` で開けます（Basic 認証あり）。
+- **注意**: 全世界公開になる `tailscale funnel` は使用しないでください。
+- **トラブルシュート**: スマホ（Android / Chrome 等）で `DNS_PROBE_FINISHED_NXDOMAIN` が出る場合は、Chrome の「セキュア DNS」や Android の「プライベート DNS」が Tailscale の MagicDNS をバイパスしていないか確認してください。
+
+##### 4. Cloudflare Tunnel + Cloudflare Access を併用する（任意）
+Tailscale を入れていない端末からも独自ドメイン（例: `router.example.com`）で開きたい場合は、同じ `127.0.0.1:8089` に対して Cloudflare Tunnel を併用できます。
+
+1. **先に Cloudflare Access を作成（必須）**:
+   Cloudflare Zero Trust → **Access → アプリケーション → セルフホスト** で対象サブドメイン（1 階層、`router.example.com` のような形式。パス空欄）を登録し、**自分のメールアドレスのみ Allow** のポリシーを関連付け、認証プロバイダー（`One-time PIN` 等）を有効にして保存します。
+2. **Cloudflare Tunnel の作成・接続**:
+   **ネットワーク → Tunnels** で `cloudflared` トンネルを作成してサーバーへサービス登録し、公開アプリケーション ルートで同じサブドメイン → `HTTP` / `127.0.0.1:8089` を設定します（DNS の CNAME は自動作成されます）。
+3. **`.dashboard.env` の反映**:
+   `DASHBOARD_ALLOWED_HOSTS` にそのホスト名をカンマ区切りで追記し、`sudo systemctl restart router-monitor-dashboard` を実行します。
+4. **公開後の確認**:
+   Tailscale OFF のシークレットウィンドウからトップページおよび `/api/summary` を開き、未認証時は Cloudflare Access のログイン画面でブロックされ、Access 通過後にさらに Basic 認証（二重ロック）を求められることを確認してください。
+
+> [!NOTE]
+> ルーターやインターネット回線自体がダウンしている間は外部からのトンネルも到達できません。リアルタイムの障害把握は Discord / Misskey 通知を利用し、外部ダッシュボードは平常時の確認や自動復旧後の履歴分析に活用してください。
+
 ---
 
 ## よくあるエラーと対処法（トラブルシューティング）
@@ -509,9 +584,11 @@ mkdir -p data
 - `dashboard.py`: ブラウザで確認できる Web ダッシュボードの HTTP サーバーおよび CLI。
 - `pyproject.toml`: パッケージ定義（`setuptools`・`[project.scripts]`）および `pytest` / `ruff` / `mypy` 設定。
 - `requirements.txt` / `requirements-dev.txt` / `requirements.lock`: 実行用・開発用依存パッケージ定義およびバージョンロックファイル。
-- `config.yaml` / `.env`: 設定ファイル。
+- `config.yaml` / `.env` / `.dashboard.env`: 設定ファイル（`.dashboard.env` は外部ダッシュボード常駐用の環境変数・権限 `600`、テンプレートは `.dashboard.env.example`）。
 - `scripts/disable_bt_autosuspend.sh`: Bluetooth USB アダプタの自動サスペンド無効化用 udev 設定スクリプト（Linux 向け）。
-- `systemd/router-monitor.service.example`: systemd サービスファイルのテンプレート。
+- `systemd/router-monitor.service.example`: 監視本体用 systemd サービスファイルのテンプレート。
+- `systemd/router-monitor-dashboard.service.example`: 外部プロキシ専用 Web ダッシュボード（`127.0.0.1:8089`・認証必須）用 systemd テンプレート。
+- `systemd/router-monitor-dashboard-local.service.example`: ローカル直アクセス専用 Web ダッシュボード（`127.0.0.1:8088`・無認証）用 systemd テンプレート。
 - `router_monitor/`: アプリケーションのコアロジック。
   - `env.py`: `PROJECT_ROOT` および `.env` ファイル読み込み（下位基盤モジュール）。
   - `types.py`: 共通コールバック・プロトコル型エイリアス定義。

@@ -1,5 +1,5 @@
 [Unit]
-Description=Router Monitor Web Dashboard
+Description=Router Monitor Web Dashboard (External Proxy / Auth Required)
 After=network-online.target router-monitor.service
 Wants=network-online.target
 
@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 
 # ========================================================================
+# 外部リバースプロキシ（Tailscale Serve / Cloudflare Tunnel 等）専用ポート (8089)
 # 以下のパス・ユーザー名を自分の環境に合わせて書き換えてください。
 # 認証情報と許可ホスト名は .dashboard.env (chmod 600) に記述します。
 # ========================================================================
@@ -16,7 +17,7 @@ EnvironmentFile=/path/to/router-monitor/.dashboard.env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/path/to/router-monitor/.venv/bin/python3 /path/to/router-monitor/dashboard.py \
     --host 127.0.0.1 \
-    --port 8088 \
+    --port 8089 \
     --config /path/to/router-monitor/config.yaml \
     --env /dev/null
 
