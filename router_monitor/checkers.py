@@ -6,12 +6,15 @@ arp_check() は `arping` を使用する（`iputils-arping` パッケージが�
 root 以外で実行する場合は CAP_NET_RAW ケーパビリティが必要）。
 """
 
+import concurrent.futures
 import logging
 import os
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 _log = logging.getLogger(__name__)
 
@@ -19,6 +22,67 @@ _RTT_SUMMARY_RE = re.compile(
     r"(?:rtt|round-trip)\s+min/avg/max/(?:mdev|stddev)\s*=\s*[\d.]+/([\d.]+)/[\d.]+/[\d.]+\s*ms"
 )
 _RTT_LINE_RE = re.compile(r"\btime[=<]\s*([\d.]+)\s*ms")
+_IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_DOWN_OPERSTATES = ("down", "lowerlayerdown", "notpresent")
+_ARPING_ERROR_RE = re.compile(
+    r"(?:operation not permitted|permission denied|cap_net_raw|no such device|"
+    r"unknown iface|device .* not found|is not up|not broadcastable|"
+    r"invalid option|unrecognized option|usage:|unknown host|bad address|"
+    r"cannot create socket|socket:|failed to get)",
+    re.IGNORECASE,
+)
+_DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+_SYS_BLUETOOTH_DIR = Path("/sys/class/bluetooth")
+_SYS_RFKILL_DIR = Path("/sys/class/rfkill")
+BT_FALLBACK_CACHE_TTL_SECONDS = 600.0
+
+_env_cache: Optional[
+    Tuple[Tuple[Optional[str], Optional[str], Optional[str]], Dict[str, str]]
+] = None
+_bt_fallback_lock = threading.Lock()
+_bt_fallback_cache: Optional[Tuple[float, Optional[bool]]] = None
+
+
+def _is_valid_interface(iface: Optional[str]) -> bool:
+    """インターフェース名の妥当性を検証する（オプション注入・パストラバーサル防止）。"""
+    if not isinstance(iface, str) or not iface:
+        return False
+    if iface.startswith("-") or iface in (".", "..") or ".." in iface:
+        return False
+    return bool(_IFACE_RE.match(iface))
+
+
+def _safe_subprocess_env() -> Dict[str, str]:
+    """子プロセスへ渡す最小限の環境変数を構築・キャッシュする（秘密環境変数を継承しない）。"""
+    global _env_cache
+    key = (
+        os.environ.get("PATH"),
+        os.environ.get("DBUS_SYSTEM_BUS_ADDRESS"),
+        os.environ.get("XDG_RUNTIME_DIR"),
+    )
+    cached = _env_cache
+    if cached is not None and cached[0] == key:
+        return cached[1].copy()
+
+    env: Dict[str, str] = {
+        "PATH": key[0] if key[0] is not None else _DEFAULT_PATH,
+        "LC_ALL": "C",
+        "LANG": "C",
+    }
+    if key[1]:
+        env["DBUS_SYSTEM_BUS_ADDRESS"] = key[1]
+    if key[2]:
+        env["XDG_RUNTIME_DIR"] = key[2]
+
+    _env_cache = (key, env)
+    return env.copy()
+
+
+def _reset_bt_fallback_cache() -> None:
+    """bluetoothctl フォールバック結果のキャッシュをクリアする（テスト用）。"""
+    global _bt_fallback_cache
+    with _bt_fallback_lock:
+        _bt_fallback_cache = None
 
 
 def _parse_ping_rtt(output: str) -> Optional[float]:
@@ -47,7 +111,7 @@ def ping_with_rtt(host: str, timeout: int = 2, count: int = 1) -> Tuple[bool, Op
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            env={**os.environ, "LC_ALL": "C"},
+            env=_safe_subprocess_env(),
             timeout=proc_timeout,
         )
         if result.returncode == 0:
@@ -68,24 +132,67 @@ def ping(host: str, timeout: int = 2, count: int = 1) -> bool:
     return ok
 
 
-def arp_check(ip: str, interface: str, timeout: int = 2) -> Optional[bool]:
+def ping_targets_parallel(
+    hosts: List[str],
+    timeout_seconds: int = 2,
+) -> Dict[str, Tuple[bool, Optional[float]]]:
+    """複数ホストへ並列で ping を送り、`{host: (ok, rtt_ms)}` を返す。"""
+    unique_hosts = list(dict.fromkeys(hosts))
+    if not unique_hosts:
+        return {}
+    if len(unique_hosts) == 1:
+        host = unique_hosts[0]
+        return {host: ping_with_rtt(host, timeout=timeout_seconds)}
+
+    max_workers = min(len(unique_hosts), 8)
+    results: Dict[str, Tuple[bool, Optional[float]]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_host = {
+            executor.submit(ping_with_rtt, host, timeout=timeout_seconds): host
+            for host in unique_hosts
+        }
+        for future, host in future_to_host.items():
+            results[host] = future.result()
+    return results
+
+
+def arp_check(ip: str, interface: Optional[str] = "", timeout: int = 2) -> Optional[bool]:
     """
     arping を実行して ARP 応答の有無を確認する。
 
     - True  : ARP 応答あり（ホスト存在確認）
     - False : ARP 応答なし
-    - None  : arping バイナリが存在しない、またはケーパビリティ不足で
-              実行自体に失敗した場合。呼び出し元は None を「不明 / 判断不可」
-              として扱い、絶対に障害判定に使ってはならない。
+    - None  : arping バイナリが存在しない、不正インターフェース、または
+              ケーパビリティ不足・デバイスエラー等で実行自体に失敗した場合。
+              呼び出し元は None を「不明 / 判断不可」として扱い、
+              絶対に障害判定に使ってはならない。
     """
+    cmd: List[str] = ["arping", "-c", "1", "-w", str(timeout)]
+    if interface:
+        if not _is_valid_interface(interface):
+            _log.debug("arp_check rejected invalid interface: %r", interface)
+            return None
+        cmd.extend(["-I", interface])
+    cmd.extend(["--", ip])
+
     try:
         result = subprocess.run(
-            ["arping", "-c", "1", "-w", str(timeout), "-I", interface, ip],
+            cmd,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_safe_subprocess_env(),
             timeout=timeout + 2,
         )
-        return result.returncode == 0
+        if result.returncode == 0:
+            return True
+        if result.returncode == 1:
+            stderr_text = result.stderr if isinstance(result.stderr, str) else ""
+            if _ARPING_ERROR_RE.search(stderr_text):
+                _log.debug("arp_check runtime error for %s on %s: %s", ip, interface, stderr_text.strip())
+                return None
+            return False
+        return None
     except subprocess.TimeoutExpired:
         return None
     except FileNotFoundError:
@@ -96,6 +203,8 @@ def arp_check(ip: str, interface: str, timeout: int = 2) -> Optional[bool]:
 
 
 def _read_operstate(iface: str) -> Optional[str]:
+    if not _is_valid_interface(iface):
+        return None
     try:
         with open(f"/sys/class/net/{iface}/operstate", "r", encoding="utf-8") as f:
             return f.read().strip().lower()
@@ -128,9 +237,9 @@ def _any_physical_iface_up() -> Optional[bool]:
     if not states:
         return None
     if physical:
-        return any(s != "down" for s in states)
-    # 仮想インタフェースのみの場合、全非ループバックが明示的に down のときだけ False
-    return not all(s == "down" for s in states)
+        return any(s not in _DOWN_OPERSTATES for s in states)
+    # 仮想インタフェースのみの場合、全非ループバックが明示的にダウン状態のときだけ False
+    return not all(s in _DOWN_OPERSTATES for s in states)
 
 
 def host_link_ok(interface: Optional[str] = None) -> bool:
@@ -140,38 +249,48 @@ def host_link_ok(interface: Optional[str] = None) -> bool:
     何らかの理由で取得できない場合は安全側に倒し True を返す。
     """
     try:
-        target_iface = interface
+        if interface:
+            state = _read_operstate(interface)
+            if state is None:
+                return True
+            return state not in _DOWN_OPERSTATES
+
+        # /proc/net/route からすべてのデフォルトゲートウェイのインターフェースを探す
+        default_ifaces: List[str] = []
         route_table_valid = False
-        if not target_iface:
-            # /proc/net/route からデフォルトゲートウェイのインターフェースを探す
-            with open("/proc/net/route", "r", encoding="utf-8") as f:
-                for line in f:
-                    stripped = line.strip()
-                    if not stripped:
-                        continue
-                    route_table_valid = True
-                    fields = stripped.split()
-                    if len(fields) >= 2 and fields[1] == "00000000":
-                        if len(fields) >= 4:
-                            try:
-                                if not (int(fields[3], 16) & 0x1):
-                                    continue
-                            except ValueError:
-                                pass
-                        target_iface = fields[0]
-                        break
+        with open("/proc/net/route", "r", encoding="utf-8") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                route_table_valid = True
+                fields = stripped.split()
+                if len(fields) >= 8 and fields[1] == "00000000" and fields[7] == "00000000":
+                    try:
+                        if not (int(fields[3], 16) & 0x1):
+                            continue
+                    except ValueError:
+                        pass
+                    if fields[0] not in default_ifaces:
+                        default_ifaces.append(fields[0])
 
-        if not target_iface:
-            if route_table_valid:
-                any_up = _any_physical_iface_up()
-                if any_up is not None:
-                    return any_up
+        if default_ifaces:
+            readable_states: List[str] = []
+            for iface in default_ifaces:
+                state = _read_operstate(iface)
+                if state is not None:
+                    readable_states.append(state)
+                    if state not in _DOWN_OPERSTATES:
+                        return True
+            if readable_states:
+                return False
             return True
 
-        state = _read_operstate(target_iface)
-        if state is None:
-            return True
-        return state != "down"
+        if route_table_valid:
+            any_up = _any_physical_iface_up()
+            if any_up is not None:
+                return any_up
+        return True
     except Exception as exc:
         _log.debug("host_link_ok failed: %s", exc)
         return True
@@ -188,6 +307,7 @@ def nm_connectivity(timeout: int = 2) -> Optional[str]:
             ["nmcli", "-t", "-f", "CONNECTIVITY", "general"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=_safe_subprocess_env(),
             timeout=timeout,
             text=True,
         )
@@ -199,16 +319,86 @@ def nm_connectivity(timeout: int = 2) -> Optional[str]:
         return None
 
 
-def bluetooth_powered(timeout: int = 2) -> Optional[bool]:
+def _bluetooth_powered_sysfs(
+    bt_dir: Optional[Path] = None,
+    rfkill_dir: Optional[Path] = None,
+) -> Optional[bool]:
     """
-    bluetoothctl show を実行して Bluetooth アダプタが Powered (有効) か確認する。
+    sysfs (`/sys/class/bluetooth/hci*`) と rfkill (`/sys/class/rfkill/rfkill*`) から
+    サブプロセスを使わずに Bluetooth アダプタの電源状態を判定する。
+    判定できない場合は None を返す。
+    """
+    bt_path = _SYS_BLUETOOTH_DIR if bt_dir is None else bt_dir
+    rf_path = _SYS_RFKILL_DIR if rfkill_dir is None else rfkill_dir
+
+    try:
+        if not bt_path.is_dir():
+            return None
+        has_hci = any(p.name.startswith("hci") for p in bt_path.iterdir())
+    except OSError:
+        return None
+
+    rfkill_states: List[bool] = []
+    try:
+        if rf_path.is_dir():
+            for entry in rf_path.iterdir():
+                if not entry.name.startswith("rfkill"):
+                    continue
+                try:
+                    rf_type = (entry / "type").read_text(encoding="utf-8").strip().lower()
+                    if rf_type != "bluetooth":
+                        continue
+                    soft = (entry / "soft").read_text(encoding="utf-8").strip()
+                    hard = (entry / "hard").read_text(encoding="utf-8").strip()
+                    if soft in ("0", "1") and hard in ("0", "1"):
+                        rfkill_states.append(soft == "0" and hard == "0")
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    if not has_hci:
+        if rfkill_states and not any(rfkill_states):
+            return False
+        return None
+
+    if rfkill_states:
+        return any(rfkill_states)
+    return None
+
+
+def bluetooth_powered(
+    timeout: int = 2,
+    *,
+    fallback_cache_ttl: Optional[float] = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> Optional[bool]:
+    """
+    Bluetooth アダプタが Powered (有効) か確認する。
+    1. まず sysfs (`/sys/class/bluetooth/hci*`) と rfkill (`/sys/class/rfkill/rfkill*`) で軽量判定する。
+    2. 判定できない場合のみ、TTL キャッシュ付きで `bluetoothctl show` へフォールバックする。
     戻り値: True (有効), False (無効/off), または失敗時 None。
     """
+    sysfs_result = _bluetooth_powered_sysfs()
+    if sysfs_result is not None:
+        return sysfs_result
+
+    ttl = BT_FALLBACK_CACHE_TTL_SECONDS if fallback_cache_ttl is None else fallback_cache_ttl
+    now = clock()
+    global _bt_fallback_cache
+    with _bt_fallback_lock:
+        if _bt_fallback_cache is not None and ttl > 0:
+            cached_at, cached_val = _bt_fallback_cache
+            if (now - cached_at) < ttl:
+                return cached_val
+
+    val: Optional[bool] = None
     try:
         result = subprocess.run(
             ["bluetoothctl", "show"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=_safe_subprocess_env(),
             timeout=timeout,
             text=True,
         )
@@ -216,8 +406,12 @@ def bluetooth_powered(timeout: int = 2) -> Optional[bool]:
             for line in result.stdout.splitlines():
                 line = line.strip().lower()
                 if "powered:" in line:
-                    return "yes" in line
-        return None
+                    val = "yes" in line
+                    break
     except Exception as exc:
         _log.debug("bluetooth_powered failed: %s", exc)
-        return None
+        val = None
+
+    with _bt_fallback_lock:
+        _bt_fallback_cache = (now, val)
+    return val

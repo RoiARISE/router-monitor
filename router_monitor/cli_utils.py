@@ -9,36 +9,25 @@ import unicodedata
 from pathlib import Path
 from typing import Dict, Optional
 
-try:
-    from dotenv import dotenv_values
-except ImportError:
-    dotenv_values = None  # type: ignore[assignment]
+from router_monitor import env as _env
+from router_monitor.env import (
+    PROJECT_ROOT,
+    dotenv_values,
+    load_env_values as _env_load_env_values,
+)
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
 
 def load_env_values(env_path: Path) -> Dict[str, str]:
-    """`.env` ファイルを辞書として読み込む（`os.environ` は書き換えない）。"""
-    if not env_path.is_file():
-        return {}
-    if dotenv_values is not None:
-        raw = dotenv_values(dotenv_path=env_path)
-        return {k: v for k, v in raw.items() if v is not None}
+    """`.env` ファイルを辞書として読み込む（`router_monitor.env.load_env_values` の互換ラッパー）。"""
+    if dotenv_values is not _env.dotenv_values:
+        return _env.load_env_values(env_path, _dotenv_values_fn=dotenv_values)
+    return _env_load_env_values(env_path)
 
-    values: Dict[str, str] = {}
-    with open(env_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k = k.strip()
-            v = v.strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-                v = v[1:-1]
-            values[k] = v
-    return values
+
+DEFAULT_CONFIG_HELP = "config.yaml のパス（デフォルト: プロジェクトルートの config.yaml）"
+DEFAULT_ENV_HELP = ".env のパス（デフォルト: プロジェクトルートの .env）"
 
 
 def add_config_args(
@@ -50,14 +39,16 @@ def add_config_args(
     """標準の `--config` と `--env` 引数を ArgumentParser に追加する。"""
     default_config = str(PROJECT_ROOT / "config.yaml")
     default_env = str(PROJECT_ROOT / ".env")
-    config_kwargs = {"default": default_config}
-    if config_help is not None:
-        config_kwargs["help"] = config_help
-    env_kwargs = {"default": default_env}
-    if env_help is not None:
-        env_kwargs["help"] = env_help
-    parser.add_argument("--config", **config_kwargs)
-    parser.add_argument("--env", **env_kwargs)
+    parser.add_argument(
+        "--config",
+        default=default_config,
+        help=DEFAULT_CONFIG_HELP if config_help is None else config_help,
+    )
+    parser.add_argument(
+        "--env",
+        default=default_env,
+        help=DEFAULT_ENV_HELP if env_help is None else env_help,
+    )
 
 
 class C:
