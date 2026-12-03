@@ -2,147 +2,781 @@
 router-monitor Web ダッシュボード
 
 ブラウザから http://localhost:8088 でアクセスできます。
-stdlib のみで動作します（追加パッケージ不要）。
+Web サーバー部分は Python 標準ライブラリのみで動作します（設定読み込みに requirements.txt の依存パッケージを使用）。
 
 使い方:
-  python3 dashboard.py                  # ポート 8088 で起動
+  python3 dashboard.py                  # ポート 8088 で起動 (127.0.0.1)
   python3 dashboard.py --port 9000      # ポート変更
   python3 dashboard.py --config path/to/config.yaml
+  DASHBOARD_AUTH_TOKEN=secret python3 dashboard.py --host 0.0.0.0
 """
 
+from __future__ import annotations
+
 import argparse
-import json
-import sys
-from datetime import datetime
+import base64
+import binascii
+import gzip
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import logging
+import os
 from pathlib import Path
+import socket
+import sys
+import threading
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Type, cast
 from urllib.parse import parse_qs, urlparse
 
 from router_monitor.cli_utils import add_config_args
 from router_monitor.config import Config, load_config
-from router_monitor.events import (
-    DEFAULT_REBOOT_REASON_META,
-    EVENT_BADGES,
-    REBOOT_REASON_META,
-    is_notable_event,
+from router_monitor.dashboard_service import (
+    DEFAULT_CACHE_SIZE,
+    DEFAULT_EVENTS_LIMIT,
+    DEFAULT_REBOOTS_LIMIT,
+    MAX_EVENTS_LIMIT,
+    MAX_EVENTS_SCAN,
+    MAX_FILTER_LEN,
+    MAX_REBOOTS_LIMIT,
+    VALID_EVENT_MODES,
+    BoundedLRUCache,
+    DashboardService,
+    ServiceResponse,
+    ServiceValidationError,
+    build_meta_payload,
+    compute_etag,
 )
-from router_monitor.logging_utils import load_jsonl_reverse
-from router_monitor.stats import get_daily_ping_stats, get_reboot_stats
 
-MAX_EVENTS_LIMIT = 1000
-MAX_EVENTS_SCAN = 50000
-TEMPLATE_PATH = Path(__file__).resolve().parent / "router_monitor" / "web" / "index.html"
+logger = logging.getLogger("router_monitor.dashboard")
+
+DEFAULT_MAX_CONCURRENT = 16
+WEB_DIR = Path(__file__).resolve().parent / "router_monitor" / "web"
+TEMPLATE_PATH = WEB_DIR / "index.html"
+
+STATIC_ASSETS: Dict[str, Tuple[Path, str]] = {
+    "/static/styles.css": (WEB_DIR / "styles.css", "text/css; charset=utf-8"),
+    "/static/app.js": (WEB_DIR / "app.js", "application/javascript; charset=utf-8"),
+}
+
+CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'"
+)
+
+_UNSET = object()
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
+_WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::", "*"})
+
+__all__ = [
+    "BoundedLRUCache",
+    "CSP_POLICY",
+    "DEFAULT_CACHE_SIZE",
+    "DEFAULT_EVENTS_LIMIT",
+    "DEFAULT_MAX_CONCURRENT",
+    "DEFAULT_REBOOTS_LIMIT",
+    "DashboardHandler",
+    "DashboardServer",
+    "DashboardService",
+    "MAX_EVENTS_LIMIT",
+    "MAX_EVENTS_SCAN",
+    "MAX_FILTER_LEN",
+    "MAX_REBOOTS_LIMIT",
+    "STATIC_ASSETS",
+    "ServiceResponse",
+    "ServiceValidationError",
+    "TEMPLATE_PATH",
+    "VALID_EVENT_MODES",
+    "WEB_DIR",
+    "build_allowed_hosts",
+    "create_server",
+    "is_host_allowed",
+    "is_loopback_host",
+    "main",
+    "parse_host_header",
+    "render_html",
+    "resolve_auth_config",
+    "safe_json_for_html",
+    "verify_authorization",
+]
 
 
-def render_html() -> str:
-    """HTML テンプレートを読み込み、Python 側のイベント/再起動理由メタデータを埋め込む。"""
-    template = TEMPLATE_PATH.read_text(encoding="utf-8")
-    reboot_reasons_payload = {
-        "reasons": REBOOT_REASON_META,
-        "default": DEFAULT_REBOOT_REASON_META,
-    }
+def safe_json_for_html(obj: Any) -> str:
+    """HTML の <script type="application/json"> 内に安全に埋め込める JSON 文字列を返す。"""
+    raw = json.dumps(obj, ensure_ascii=False, default=str)
     return (
-        template
-        .replace("__EVENT_BADGES__", json.dumps(EVENT_BADGES, ensure_ascii=False))
-        .replace("__REBOOT_REASONS__", json.dumps(reboot_reasons_payload, ensure_ascii=False))
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
     )
 
 
+def render_html(meta: Optional[Dict[str, Any]] = None) -> str:
+    """HTML テンプレートを読み込み、application/json データブロックとしてメタデータを安全に埋め込む。"""
+    template = TEMPLATE_PATH.read_text(encoding="utf-8")
+    payload = meta if meta is not None else build_meta_payload()
+    return template.replace("__DASHBOARD_META__", safe_json_for_html(payload))
+
+
+def _strip_ipv6_brackets(host: str) -> str:
+    if host.startswith("[") and host.endswith("]"):
+        return host[1:-1]
+    return host
+
+
+def is_loopback_host(host: str) -> bool:
+    """バインド先ホストがループバックアドレス / localhost かどうか判定する。"""
+    normalized = _strip_ipv6_brackets((host or "").strip()).lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def parse_host_header(host_header: Optional[str]) -> Optional[str]:
+    """HTTP Host ヘッダを検証・パースし、正規化済みホスト名/IP（小文字・ポート/角括弧なし）を返す。"""
+    if not host_header or not isinstance(host_header, str):
+        return None
+    raw = host_header.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None
+    if "@" in raw or "/" in raw or "\\" in raw:
+        return None
+
+    host_part = ""
+    port_part = ""
+    if raw.startswith("["):
+        end_idx = raw.find("]")
+        if end_idx == -1:
+            return None
+        host_part = raw[1:end_idx]
+        rest = raw[end_idx + 1:]
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port_part = rest[1:]
+        try:
+            ipaddress.IPv6Address(host_part)
+        except ValueError:
+            return None
+    else:
+        if raw.count(":") > 1:
+            return None
+        if ":" in raw:
+            host_part, port_part = raw.split(":", 1)
+        else:
+            host_part = raw
+
+    if not host_part:
+        return None
+    if port_part:
+        if not port_part.isdigit():
+            return None
+        port_num = int(port_part)
+        if port_num < 1 or port_num > 65535:
+            return None
+
+    return host_part.rstrip(".").lower()
+
+
+def _parse_allowed_hosts_env(raw: str) -> Set[str]:
+    hosts: Set[str] = set()
+    for part in raw.split(","):
+        parsed = parse_host_header(part.strip())
+        if parsed:
+            hosts.add(parsed)
+    return hosts
+
+
+def _collect_local_hostnames() -> Set[str]:
+    names: Set[str] = set()
+    for fn in (socket.gethostname, socket.getfqdn):
+        try:
+            name = fn()
+            if name:
+                norm = name.strip().rstrip(".").lower()
+                if norm:
+                    names.add(norm)
+                    if "." not in norm:
+                        names.add(f"{norm}.local")
+        except OSError:
+            pass
+    return names
+
+
+def build_allowed_hosts(
+    bind_host: str,
+    explicit_allowed_hosts: Optional[Iterable[str]] = None,
+) -> Tuple[Set[str], bool]:
+    """
+    バインド先に応じた Host ヘッダ許可リストと、LAN/プライベート IP リテラル許可フラグを返す。
+    DNS Rebinding 攻撃では攻撃者ドメイン名が Host ヘッダに送られるため、未許可ドメインを確実に拒否する。
+    """
+    explicit: Set[str] = set()
+    if explicit_allowed_hosts is not None:
+        for item in explicit_allowed_hosts:
+            parsed = parse_host_header(str(item))
+            if parsed:
+                explicit.add(parsed)
+
+    bind_norm = _strip_ipv6_brackets((bind_host or "").strip()).rstrip(".").lower()
+
+    if is_loopback_host(bind_norm):
+        allowed = set(_LOOPBACK_HOSTS)
+        if bind_norm:
+            allowed.add(bind_norm)
+        allowed.update(explicit)
+        return allowed, False
+
+    if explicit:
+        allowed = set(explicit)
+        allowed.update(_LOOPBACK_HOSTS)
+        if bind_norm and bind_norm not in _WILDCARD_HOSTS:
+            allowed.add(bind_norm)
+        return allowed, False
+
+    if bind_norm in _WILDCARD_HOSTS:
+        allowed = set(_LOOPBACK_HOSTS)
+        allowed.update(_collect_local_hostnames())
+        return allowed, True
+
+    allowed = set(_LOOPBACK_HOSTS)
+    allowed.add(bind_norm)
+    return allowed, False
+
+
+def is_host_allowed(
+    host_header: Optional[str],
+    allowed_hosts: Set[str],
+    allow_private_ip_literals: bool = False,
+) -> bool:
+    parsed = parse_host_header(host_header)
+    if parsed is None:
+        return False
+    if parsed in allowed_hosts:
+        return True
+    if allow_private_ip_literals:
+        try:
+            ip_obj = ipaddress.ip_address(parsed)
+            if ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def resolve_auth_config(
+    host: str,
+    *,
+    basic_auth: Any = _UNSET,
+    auth_token: Any = _UNSET,
+    allow_insecure_no_auth: bool = False,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    認証設定を解決・検証する。
+    - ループバックバインド時は既定無認証（環境変数設定時は有効化）。
+    - 非ループバックバインド時は DASHBOARD_BASIC_AUTH または DASHBOARD_AUTH_TOKEN が必須。
+      未設定時は allow_insecure_no_auth=True でない限り ValueError を送出する。
+    """
+    raw_basic = os.environ.get("DASHBOARD_BASIC_AUTH", "") if basic_auth is _UNSET else (basic_auth or "")
+    raw_token = os.environ.get("DASHBOARD_AUTH_TOKEN", "") if auth_token is _UNSET else (auth_token or "")
+
+    basic_val: Optional[str] = raw_basic if raw_basic else None
+    token_val: Optional[str] = raw_token.strip() if raw_token and raw_token.strip() else None
+
+    if basic_val is not None:
+        user, sep, pwd = basic_val.partition(":")
+        if sep != ":" or not user or not pwd:
+            raise ValueError(
+                "DASHBOARD_BASIC_AUTH は 'user:pass' 形式（ユーザー名・パスワードともに空不可）で指定してください"
+            )
+
+    if not is_loopback_host(host) and basic_val is None and token_val is None:
+        if allow_insecure_no_auth:
+            logger.warning(
+                "非ループバック (%s) で無認証起動します (--allow-insecure-no-auth 指定)。LAN 内以外へ公開しないでください。",
+                host,
+            )
+        else:
+            raise ValueError(
+                f"非ループバックホスト ({host}) で起動するには認証設定が必要です。"
+                "環境変数 DASHBOARD_BASIC_AUTH ('user:pass') または DASHBOARD_AUTH_TOKEN を設定するか、"
+                "リスクを理解した上で --allow-insecure-no-auth を指定してください。"
+            )
+
+    return basic_val, token_val
+
+
+def verify_authorization(
+    auth_header: Optional[str],
+    *,
+    basic_auth: Optional[str],
+    auth_token: Optional[str],
+) -> bool:
+    """Authorization ヘッダをタイミング安全 (hmac.compare_digest) に検証する。"""
+    if basic_auth is None and auth_token is None:
+        return True
+    if not auth_header or not isinstance(auth_header, str):
+        return False
+
+    parts = auth_header.strip().split(None, 1)
+    if len(parts) != 2:
+        return False
+    scheme, credential = parts[0].lower(), parts[1].strip()
+    if not credential:
+        return False
+
+    if scheme == "basic" and basic_auth is not None:
+        try:
+            decoded = base64.b64decode(credential.encode("ascii"), validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            return False
+        return hmac.compare_digest(decoded.encode("utf-8"), basic_auth.encode("utf-8"))
+
+    if scheme == "bearer" and auth_token is not None:
+        return hmac.compare_digest(credential.encode("utf-8"), auth_token.encode("utf-8"))
+
+    return False
+
+
+def _etag_matches(if_none_match: Optional[str], current_etag: str) -> bool:
+    if not if_none_match:
+        return False
+
+    def _norm(tag: str) -> str:
+        t = tag.strip()
+        if t.startswith("W/"):
+            t = t[2:].strip()
+        return t
+
+    target = _norm(current_etag)
+    for part in if_none_match.split(","):
+        candidate = part.strip()
+        if candidate == "*":
+            return True
+        if _norm(candidate) == target:
+            return True
+    return False
+
+
+def _accepts_gzip(accept_encoding: Optional[str]) -> bool:
+    if not accept_encoding:
+        return False
+    for raw_part in accept_encoding.split(","):
+        part = raw_part.strip().lower()
+        if not part:
+            continue
+        encoding, *params = [p.strip() for p in part.split(";")]
+        if encoding != "gzip":
+            continue
+        q_val = 1.0
+        for param in params:
+            if param.startswith("q="):
+                try:
+                    q_val = float(param[2:])
+                except ValueError:
+                    q_val = 0.0
+        if q_val > 0.0:
+            return True
+    return False
+
+
 class DashboardServer(ThreadingHTTPServer):
-    def __init__(self, server_address, RequestHandlerClass, config: Config):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        RequestHandlerClass: Type[BaseHTTPRequestHandler],
+        config: Config,
+        *,
+        basic_auth: Optional[str] = None,
+        auth_token: Optional[str] = None,
+        allowed_hosts: Optional[Set[str]] = None,
+        allow_private_ip_literals: bool = False,
+        max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+        cache_size: int = DEFAULT_CACHE_SIZE,
+        service: Optional[DashboardService] = None,
+    ) -> None:
+        host_str = _strip_ipv6_brackets(server_address[0]) if server_address and server_address[0] else ""
+        try:
+            if isinstance(ipaddress.ip_address(host_str), ipaddress.IPv6Address):
+                self.address_family = socket.AF_INET6
+                server_address = (host_str, server_address[1])
+        except ValueError:
+            pass
+
         self.config = config
-        self.html_bytes = render_html().encode("utf-8")
+        self.service = service or DashboardService(config, cache_size=cache_size)
+        self.cache = self.service.cache
+        self.basic_auth = basic_auth
+        self.auth_token = auth_token
+        self.max_concurrent = max(1, max_concurrent)
+        self._concurrency_sem = threading.BoundedSemaphore(self.max_concurrent)
+
+        if allowed_hosts is None:
+            bind_host = server_address[0] if server_address else "127.0.0.1"
+            self.allowed_hosts, self.allow_private_ip_literals = build_allowed_hosts(bind_host)
+        else:
+            self.allowed_hosts = set(allowed_hosts)
+            self.allow_private_ip_literals = allow_private_ip_literals
+
+        self.html_bytes = render_html(self.service.get_meta().data).encode("utf-8")
+        self.html_etag = compute_etag(self.html_bytes)
+
+        self.static_assets: Dict[str, Tuple[bytes, str, str]] = {}
+        for route, (asset_path, content_type) in STATIC_ASSETS.items():
+            raw_bytes = asset_path.read_bytes()
+            self.static_assets[route] = (raw_bytes, content_type, compute_etag(raw_bytes))
+
         super().__init__(server_address, RequestHandlerClass)
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
+    timeout = 10
+    protocol_version = "HTTP/1.1"
+    _idle_keepalive: bool = False
+
+    def setup(self) -> None:
+        self._idle_keepalive = False
+        super().setup()
+
+    def parse_request(self) -> bool:
+        self._idle_keepalive = False
+        return super().parse_request()
+
+    def handle_one_request(self) -> None:
+        super().handle_one_request()
+        self._idle_keepalive = not self.close_connection
+
+    def do_GET(self) -> None:
+        srv = cast(DashboardServer, self.server)
+        acquired = srv._concurrency_sem.acquire(blocking=False)
+        if not acquired:
+            logger.warning("Concurrency limit reached (%d), returning 503", srv.max_concurrent)
+            self._send_json(
+                {"error": "service temporarily unavailable"},
+                status=503,
+                extra_headers={"Retry-After": "1", "Connection": "close"},
+                enable_compression=False,
+            )
+            return
+
+        try:
+            host_header = self.headers.get("Host")
+            if not is_host_allowed(
+                host_header,
+                srv.allowed_hosts,
+                allow_private_ip_literals=srv.allow_private_ip_literals,
+            ):
+                logger.warning("Rejected request with disallowed Host header: %r", host_header)
+                self._send_json({"error": "forbidden host"}, status=403, enable_compression=False)
+                return
+
+            if not verify_authorization(
+                self.headers.get("Authorization"),
+                basic_auth=srv.basic_auth,
+                auth_token=srv.auth_token,
+            ):
+                logger.warning("Unauthorized access attempt from %s to %s", self.client_address[0], self.path)
+                self._send_json(
+                    {"error": "unauthorized"},
+                    status=401,
+                    extra_headers={"WWW-Authenticate": 'Basic realm="Router Monitor"'},
+                    enable_compression=False,
+                )
+                return
+
+            self._dispatch_get(srv)
+        except ServiceValidationError as exc:
+            self._send_json({"error": str(exc)}, status=400, enable_compression=False)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            logger.debug("Client connection closed while handling %s", self.path)
+        except Exception:
+            logger.exception("Unhandled exception while handling GET %s", self.path)
+            try:
+                self._send_json(
+                    {"error": "internal server error"},
+                    status=500,
+                    enable_compression=False,
+                )
+            except OSError:
+                pass
+        finally:
+            srv._concurrency_sem.release()
+
+    def _dispatch_get(self, srv: DashboardServer) -> None:
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
-        cfg: Config = self.server.config  # type: ignore[attr-defined]
+        path = parsed.path
 
-        if parsed.path == "/":
-            self._html()
-        elif parsed.path == "/api/summary":
-            self._json(self._summary(cfg))
-        elif parsed.path == "/api/events":
-            raw_limit = qs.get("limit", ["200"])[0]
-            try:
-                limit = int(raw_limit)
-            except ValueError:
-                self._json({"error": "invalid limit"}, status=400)
-                return
-            if limit <= 0:
-                self._json({"error": "limit must be positive"}, status=400)
-                return
-            limit = min(limit, MAX_EVENTS_LIMIT)
-            include_ping = qs.get("include_ping", ["0"])[0].lower() in ("1", "true", "yes")
-            if include_ping:
-                events = load_jsonl_reverse(cfg.logging.events_path, limit=limit)
-            else:
-                events = load_jsonl_reverse(
-                    cfg.logging.events_path,
-                    limit=limit,
-                    predicate=is_notable_event,
-                    max_scan=MAX_EVENTS_SCAN,
+        if path == "/":
+            self._send_bytes(
+                srv.html_bytes,
+                content_type="text/html; charset=utf-8",
+                status=200,
+                cache_control="no-cache",
+                etag=srv.html_etag,
+            )
+        elif path in srv.static_assets:
+            asset_bytes, content_type, etag = srv.static_assets[path]
+            self._send_bytes(
+                asset_bytes,
+                content_type=content_type,
+                status=200,
+                cache_control="no-cache",
+                etag=etag,
+            )
+        elif path == "/api/meta":
+            self._send_service_response(srv.service.get_meta())
+        elif path == "/api/summary":
+            raw_date = qs.get("date", [""])[0]
+            self._send_service_response(srv.service.get_summary(raw_date=raw_date or None))
+        elif path == "/api/events":
+            raw_limit = qs.get("limit", [str(DEFAULT_EVENTS_LIMIT)])[0]
+            raw_mode = qs.get("mode", [""])[0]
+            include_ping = qs["include_ping"][0] if "include_ping" in qs else None
+            event_filter = qs.get("event", [""])[0]
+            q_filter = qs.get("q", [""])[0]
+            self._send_service_response(
+                srv.service.get_events(
+                    raw_limit=raw_limit,
+                    raw_mode=raw_mode or None,
+                    include_ping=include_ping,
+                    event_filter=event_filter,
+                    q_filter=q_filter,
                 )
-            self._json(events)
-        elif parsed.path == "/api/reboots":
-            self._json(load_jsonl_reverse(cfg.logging.reboots_path))
+            )
+        elif path == "/api/reboots":
+            raw_limit = qs.get("limit", [str(DEFAULT_REBOOTS_LIMIT)])[0]
+            self._send_service_response(srv.service.get_reboots(raw_limit=raw_limit))
         else:
-            self.send_error(404)
+            self._send_json({"error": "not found"}, status=404, enable_compression=False)
 
-    def _summary(self, cfg: Config) -> dict:
-        now = datetime.now().astimezone()
-        reboot = get_reboot_stats(cfg.logging.reboots_path, now)
-        ping = get_daily_ping_stats(cfg.logging.events_path, now)
-        return {
-            "reboot":           reboot,
-            "ping_today":       ping,
-            "interval_seconds": cfg.interval_seconds,
-            "last_updated":     now.isoformat(),
-        }
+    def _send_service_response(self, resp: ServiceResponse) -> None:
+        self._send_bytes(
+            resp.payload_bytes,
+            content_type="application/json; charset=utf-8",
+            status=200,
+            cache_control="no-store",
+            etag=resp.etag,
+            extra_headers=resp.extra_headers or None,
+        )
 
-    def _html(self):
-        data: bytes = self.server.html_bytes  # type: ignore[attr-defined]
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+    def _send_security_headers(self, *, cache_control: Optional[str]) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP_POLICY)
+        if cache_control:
+            self.send_header("Cache-Control", cache_control)
 
-    def _json(self, obj, status: int = 200):
+    def _send_json(
+        self,
+        obj: Any,
+        *,
+        status: int = 200,
+        etag: Optional[str] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        enable_compression: bool = True,
+    ) -> None:
         data = json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
+        self._send_bytes(
+            data,
+            content_type="application/json; charset=utf-8",
+            status=status,
+            cache_control="no-store",
+            etag=etag,
+            extra_headers=extra_headers,
+            enable_compression=enable_compression,
+        )
+
+    def _should_send_keep_alive(self, extra_headers: Optional[Dict[str, str]]) -> bool:
+        if self.close_connection or self.request_version != "HTTP/1.1":
+            return False
+        if self.timeout is None or self.timeout <= 0:
+            return False
+        if extra_headers:
+            for k, v in extra_headers.items():
+                if k.lower() == "connection" and "close" in v.lower():
+                    return False
+        return True
+
+    def _send_bytes(
+        self,
+        data: bytes,
+        *,
+        content_type: str,
+        status: int = 200,
+        cache_control: Optional[str] = None,
+        etag: Optional[str] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        enable_compression: bool = True,
+    ) -> None:
+        send_keep_alive = self._should_send_keep_alive(extra_headers)
+
+        if status == 200 and etag and _etag_matches(self.headers.get("If-None-Match"), etag):
+            self.send_response(304)
+            self._send_security_headers(cache_control=cache_control)
+            self.send_header("ETag", etag)
+            self.send_header("Vary", "Accept-Encoding")
+            if send_keep_alive and self.timeout is not None:
+                self.send_header("Keep-Alive", f"timeout={max(1, int(self.timeout))}")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        body = data
+        use_gzip = enable_compression and _accepts_gzip(self.headers.get("Accept-Encoding"))
+        if use_gzip:
+            body = gzip.compress(data, compresslevel=6)
+
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
+        self._send_security_headers(cache_control=cache_control)
+        self.send_header("Content-Type", content_type)
+        if etag:
+            self.send_header("ETag", etag)
+        if enable_compression:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        if send_keep_alive and self.timeout is not None:
+            self.send_header("Keep-Alive", f"timeout={max(1, int(self.timeout))}")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(body)
 
-    def log_message(self, format, *args):
-        pass  # アクセスログを抑制
+    def log_error(self, format: str, *args: Any) -> None:
+        is_timeout = (
+            any(isinstance(a, TimeoutError) for a in args)
+            or "Request timed out" in format
+        )
+        if self._idle_keepalive and is_timeout:
+            logger.debug("%s - %s", self.address_string(), format % args)
+            return
+        self.log_message(format, *args)
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        try:
+            status_int = int(code)
+        except (TypeError, ValueError):
+            status_int = 0
+
+        if status_int >= 500:
+            logger.error('%s "%s" %s %s', self.address_string(), self.requestline, code, size)
+        elif status_int >= 400:
+            logger.warning('%s "%s" %s %s', self.address_string(), self.requestline, code, size)
+        else:
+            logger.debug('%s "%s" %s %s', self.address_string(), self.requestline, code, size)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        logger.warning("%s - %s", self.address_string(), format % args)
 
 
-def create_server(host: str, port: int, config: Config) -> DashboardServer:
-    return DashboardServer((host, port), DashboardHandler, config)
+def create_server(
+    host: str,
+    port: int,
+    config: Config,
+    *,
+    basic_auth: Any = _UNSET,
+    auth_token: Any = _UNSET,
+    allow_insecure_no_auth: bool = False,
+    allowed_hosts: Any = _UNSET,
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+    cache_size: int = DEFAULT_CACHE_SIZE,
+    service: Optional[DashboardService] = None,
+) -> DashboardServer:
+    resolved_basic, resolved_token = resolve_auth_config(
+        host,
+        basic_auth=basic_auth,
+        auth_token=auth_token,
+        allow_insecure_no_auth=allow_insecure_no_auth,
+    )
+
+    explicit_hosts: Optional[Iterable[str]]
+    if allowed_hosts is _UNSET:
+        env_hosts = os.environ.get("DASHBOARD_ALLOWED_HOSTS", "").strip()
+        explicit_hosts = _parse_allowed_hosts_env(env_hosts) if env_hosts else None
+    else:
+        explicit_hosts = allowed_hosts
+
+    computed_allowed_hosts, allow_private_ips = build_allowed_hosts(host, explicit_hosts)
+    return DashboardServer(
+        (host, port),
+        DashboardHandler,
+        config,
+        basic_auth=resolved_basic,
+        auth_token=resolved_token,
+        allowed_hosts=computed_allowed_hosts,
+        allow_private_ip_literals=allow_private_ips,
+        max_concurrent=max_concurrent,
+        cache_size=cache_size,
+        service=service,
+    )
 
 
-def main():
+def main(argv: Optional[List[str]] = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
     parser = argparse.ArgumentParser(description="router-monitor Web ダッシュボード")
-    parser.add_argument("--host", default="127.0.0.1", help="バインドするホスト名/IP (デフォルト: 127.0.0.1、LAN公開時は 0.0.0.0)")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="バインドするホスト名/IP (デフォルト: 127.0.0.1、LAN公開時は 0.0.0.0 + 認証必須)",
+    )
     parser.add_argument("--port", type=int, default=8088)
+    parser.add_argument(
+        "--allow-insecure-no-auth",
+        action="store_true",
+        help="非ループバックバインド時に認証なしでの起動を明示的に許可する（非推奨）",
+    )
     add_config_args(parser)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
-        config = load_config(args.config, args.env)
+        config = load_config(args.config, args.env, require_secrets=False)
     except (ValueError, FileNotFoundError) as e:
-        print(f"設定読み込みエラー: {e}")
-        sys.exit(1)
+        print(f"設定読み込みエラー: {e}", file=sys.stderr)
+        return 1
 
-    server = create_server(args.host, args.port, config)
+    try:
+        server = create_server(
+            args.host,
+            args.port,
+            config,
+            allow_insecure_no_auth=args.allow_insecure_no_auth,
+        )
+    except (ValueError, OSError) as e:
+        print(f"起動エラー: {e}", file=sys.stderr)
+        return 1
+
+    auth_mode = (
+        "有効"
+        if (server.basic_auth is not None or server.auth_token is not None)
+        else "無効"
+    )
+    logger.info("Dashboard server started on %s:%s (auth=%s)", args.host, args.port, auth_mode)
+
     host_display = "localhost" if args.host == "127.0.0.1" else args.host
-    print(f"Dashboard: http://{host_display}:{args.port}")
+    print(f"Dashboard: http://{host_display}:{args.port} (認証: {auth_mode})")
     print("終了: Ctrl+C")
     try:
         server.serve_forever()
@@ -150,7 +784,8 @@ def main():
         print("\n停止しました。")
     finally:
         server.server_close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

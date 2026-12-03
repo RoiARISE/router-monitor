@@ -4,135 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Router Monitor</title>
-  <style>
-    *, *::before, *::after { margin:0; padding:0; box-sizing:border-box; }
-
-    :root {
-      --bg:       #080c14;
-      --surface:  #0f1520;
-      --border:   rgba(255,255,255,.07);
-      --text:     #e2e8f0;
-      --muted:    #64748b;
-      --accent:   #3b82f6;
-      --green:    #10b981;
-      --orange:   #f59e0b;
-      --red:      #ef4444;
-      --purple:   #8b5cf6;
-    }
-
-    body {
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans JP', sans-serif;
-      background:var(--bg);
-      color:var(--text);
-      min-height:100vh;
-    }
-
-    /* ── header ─────────────────────────────────────────── */
-    header {
-      background:rgba(15,21,32,.8);
-      backdrop-filter:blur(12px);
-      border-bottom:1px solid var(--border);
-      position:sticky; top:0; z-index:100;
-      padding:0 24px;
-    }
-    .header-inner {
-      max-width:1200px; margin:0 auto;
-      display:flex; align-items:center; justify-content:space-between;
-      height:60px;
-    }
-    .logo { display:flex; align-items:center; gap:10px; }
-    .logo-icon { font-size:24px; }
-    .logo h1 { font-size:18px; font-weight:700; letter-spacing:-.3px; }
-    .header-right { display:flex; align-items:center; gap:12px; font-size:13px; color:var(--muted); }
-    .dot {
-      width:8px; height:8px; border-radius:50%;
-      background:var(--green);
-      box-shadow:0 0 6px var(--green);
-      animation:pulse 2s infinite;
-    }
-    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.4} }
-    #refresh-countdown { font-variant-numeric:tabular-nums; }
-
-    /* ── main ────────────────────────────────────────────── */
-    main { max-width:1200px; margin:0 auto; padding:28px 24px 60px; }
-
-    /* ── stat cards ──────────────────────────────────────── */
-    .cards {
-      display:grid;
-      grid-template-columns:repeat(auto-fill, minmax(230px, 1fr));
-      gap:16px; margin-bottom:32px;
-    }
-    .card {
-      background:var(--surface);
-      border:1px solid var(--border);
-      border-radius:16px;
-      padding:20px 22px;
-      display:flex; flex-direction:column; gap:6px;
-      transition:transform .15s, box-shadow .15s;
-    }
-    .card:hover { transform:translateY(-2px); box-shadow:0 8px 32px rgba(0,0,0,.4); }
-    .card-label { font-size:12px; font-weight:500; color:var(--muted); text-transform:uppercase; letter-spacing:.6px; }
-    .card-value { font-size:36px; font-weight:800; line-height:1; }
-    .card-sub   { font-size:12px; color:var(--muted); }
-    .accent  { color:var(--accent); }
-    .green   { color:var(--green);  }
-    .orange  { color:var(--orange); }
-    .red     { color:var(--red);    }
-    .purple  { color:var(--purple); }
-
-    /* ── section ─────────────────────────────────────────── */
-    .section { margin-bottom:32px; }
-    .section-header {
-      display:flex; align-items:center; justify-content:space-between;
-      margin-bottom:14px;
-    }
-    .section-header h2 { font-size:15px; font-weight:600; }
-    .toggle-btn {
-      font-size:12px; padding:4px 12px; border-radius:20px;
-      border:1px solid var(--border); background:transparent;
-      color:var(--muted); cursor:pointer; transition:all .15s;
-    }
-    .toggle-btn:hover { border-color:var(--accent); color:var(--accent); }
-
-    /* ── table ───────────────────────────────────────────── */
-    .tbl-wrap { overflow-x:auto; border-radius:12px; border:1px solid var(--border); }
-    table { width:100%; border-collapse:collapse; font-size:13px; }
-    th {
-      text-align:left; padding:10px 14px;
-      background:rgba(255,255,255,.03);
-      color:var(--muted); font-weight:500; font-size:11px;
-      text-transform:uppercase; letter-spacing:.5px;
-      border-bottom:1px solid var(--border);
-    }
-    td { padding:10px 14px; border-bottom:1px solid rgba(255,255,255,.04); vertical-align:top; }
-    tr:last-child td { border-bottom:none; }
-    tr:hover td { background:rgba(255,255,255,.02); }
-
-    .badge {
-      display:inline-block; padding:2px 8px; border-radius:20px;
-      font-size:11px; font-weight:600; white-space:nowrap;
-    }
-    .badge-gray   { background:rgba(100,116,139,.15); color:#94a3b8; }
-    .badge-green  { background:rgba(16,185,129,.15);  color:#34d399; }
-    .badge-orange { background:rgba(245,158,11,.15);  color:#fbbf24; }
-    .badge-red    { background:rgba(239,68,68,.15);   color:#f87171; }
-    .badge-blue   { background:rgba(59,130,246,.15);  color:#60a5fa; }
-    .badge-purple { background:rgba(139,92,246,.15);  color:#a78bfa; }
-
-    .detail-kv { display:flex; flex-wrap:wrap; gap:4px; }
-    .kv { font-size:11px; color:var(--muted); }
-    .kv span { color:var(--text); }
-
-    .empty { padding:32px; text-align:center; color:var(--muted); font-size:13px; }
-
-    /* ── ping row color ──────────────────────────────────── */
-    .ping-ok td { opacity:.4; }
-
-    @media(max-width:600px) {
-      main { padding:16px 12px 40px; }
-      .card-value { font-size:28px; }
-    }
-  </style>
+  <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
 
@@ -143,29 +15,78 @@
       <h1>Router Monitor</h1>
     </div>
     <div class="header-right">
-      <div class="dot"></div>
-      <span id="last-updated">--</span>
-      <span>次回更新 <span id="refresh-countdown">30</span>s</span>
+      <div class="status-meta">
+        <div class="dot" id="status-dot"></div>
+        <span class="monitor-pill muted" id="monitor-pill">確認中...</span>
+        <span id="last-updated">--</span>
+        <span id="countdown-wrap">次回更新 <span id="refresh-countdown">30</span>s</span>
+      </div>
+      <div class="header-actions">
+        <button class="icon-btn" id="btn-refresh" type="button" title="今すぐ更新">↻ 更新</button>
+        <button
+          class="icon-btn"
+          id="btn-pause"
+          type="button"
+          title="自動更新を一時停止/再開"
+          aria-label="自動更新を一時停止"
+          aria-pressed="false"
+        >⏸</button>
+      </div>
     </div>
   </div>
 </header>
 
 <main>
+  <div class="banner banner-error" id="error-banner" role="alert"></div>
+  <div class="banner banner-warn" id="monitor-banner" role="status"></div>
+
+  <div class="summary-bar">
+    <h2>📊 監視サマリー</h2>
+    <div class="date-controls">
+      <input type="date" id="summary-date" class="ctrl-input" aria-label="サマリー対象日付">
+      <button class="icon-btn" id="btn-date-today" type="button" title="今日に戻す">今日</button>
+    </div>
+  </div>
+
   <div class="cards" id="cards">
     <!-- JS で生成 -->
   </div>
 
-  <div class="section">
+  <div class="section" id="section-events">
     <div class="section-header">
-      <h2>📋 直近のイベント</h2>
-      <button class="toggle-btn" id="toggle-ping" onclick="togglePing()">
-        ping_cycle を表示
-      </button>
+      <div class="section-title">
+        <h2>📋 直近のイベント</h2>
+        <span class="count-pill" id="events-count">--</span>
+      </div>
+      <div class="section-controls">
+        <div class="seg-group" role="group" aria-label="イベント表示フィルタ">
+          <button class="seg-btn" type="button" data-mode="important">重要イベント</button>
+          <button class="seg-btn" type="button" data-mode="notable">異常ping含む</button>
+          <button class="seg-btn" type="button" data-mode="all">すべて</button>
+        </div>
+        <select id="events-type" class="ctrl-select" aria-label="イベント種別絞り込み">
+          <option value="">すべての種別</option>
+        </select>
+        <input
+          id="events-search"
+          type="search"
+          class="ctrl-input"
+          placeholder="イベント・詳細を検索..."
+          aria-label="イベント検索"
+        >
+        <select id="events-limit" class="ctrl-select" aria-label="表示件数">
+          <option value="30">30件</option>
+          <option value="50">50件</option>
+          <option value="100">100件</option>
+          <option value="200">200件</option>
+        </select>
+      </div>
     </div>
-    <div class="tbl-wrap">
-      <table>
+    <div class="notice-bar" id="events-truncated-notice" role="status"></div>
+    <div class="tbl-wrap tbl-wrap-events">
+      <table id="events-table">
         <thead>
-          <tr><th>日時</th><th>イベント</th><th>詳細</th></tr>
+          <tr><th>日時 (ローカル時刻)</th><th>イベント</th><th>詳細</th></tr>
         </thead>
         <tbody id="events-body">
           <tr><td colspan="3" class="empty">読み込み中...</td></tr>
@@ -174,14 +95,22 @@
     </div>
   </div>
 
-  <div class="section">
+  <div class="section" id="section-reboots">
     <div class="section-header">
-      <h2>⚡ 再起動履歴</h2>
+      <div class="section-title">
+        <h2>⚡ 再起動履歴</h2>
+        <span class="count-pill" id="reboots-count">--</span>
+      </div>
+      <div class="section-controls">
+        <button class="toggle-btn hidden" id="toggle-reboots-expand" type="button">
+          高さを広げる
+        </button>
+      </div>
     </div>
-    <div class="tbl-wrap">
-      <table>
+    <div class="tbl-wrap tbl-wrap-reboots" id="reboots-wrap">
+      <table id="reboots-table">
         <thead>
-          <tr><th>日時</th><th>試行</th><th>OFF時間</th><th>理由</th></tr>
+          <tr><th>日時 (ローカル時刻)</th><th>試行</th><th>OFF時間</th><th>理由</th></tr>
         </thead>
         <tbody id="reboots-body">
           <tr><td colspan="4" class="empty">読み込み中...</td></tr>
@@ -191,179 +120,7 @@
   </div>
 </main>
 
-<script>
-let showPing = false;
-let countdown = 30;
-let countdownTimer;
-
-// ── イベント種別 → badge class / 再起動理由 ───────────────
-const BADGE = __EVENT_BADGES__;
-const REBOOT_REASONS = __REBOOT_REASONS__;
-
-function badgeClass(event) { return BADGE[event] || 'badge-gray'; }
-
-function fmtTs(ts) {
-  if (!ts) return '--';
-  return ts.replace('T', ' ').slice(0, 19);
-}
-
-function escapeHtml(unsafe) {
-  return String(unsafe)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
-}
-
-function fmtVal(k, v) {
-  if (k.endsWith('_ping_ms')) {
-    return v === null || v === undefined ? '-' : `${v}ms`;
-  }
-  return v;
-}
-
-function fmtKV(entry) {
-  const skip = new Set(['timestamp','event']);
-  const pairs = Object.entries(entry)
-    .filter(([k]) => !skip.has(k))
-    .map(([k,v]) => `<span class="kv">${escapeHtml(k)}=<span>${escapeHtml(fmtVal(k, v))}</span></span>`)
-    .join('');
-  return pairs ? `<div class="detail-kv">${pairs}</div>` : '';
-}
-
-// ── サマリーカード ────────────────────────────────────────
-async function loadSummary() {
-  const r = await fetch('/api/summary').then(r => r.json()).catch(() => null);
-  if (!r) return;
-
-  document.getElementById('last-updated').textContent = fmtTs(r.last_updated);
-
-  const reboot = r.reboot;
-  const ping   = r.ping_today;
-  const intervalSec = r.interval_seconds || 30;
-  const rf     = ping.router_false;
-  const ef     = ping.external_false;
-  const stable = rf === 0 && ef === 0 && reboot.today === 0;
-
-  const cards = [
-    {
-      label: '累計再起動回数',
-      value: reboot.total,
-      sub:   `今月 ${reboot.month}回`,
-      cls:   reboot.total === 0 ? 'green' : 'orange',
-    },
-    {
-      label: '今日の再起動回数',
-      value: reboot.today,
-      sub:   '本日',
-      cls:   reboot.today === 0 ? 'green' : 'red',
-    },
-    {
-      label: '今日の通信安定性',
-      value: stable ? '✅' : '⚠️',
-      sub:   `ルーター失敗 ${rf}回 / 外部 ${ef}回`,
-      cls:   stable ? 'green' : 'orange',
-    },
-    {
-      label: '今日の監視回数',
-      value: ping.total_cycles,
-      sub:   `${(ping.total_cycles * intervalSec / 3600).toFixed(1)} 時間分`,
-      cls:   'accent',
-    },
-  ];
-
-  document.getElementById('cards').innerHTML = cards.map(c => `
-    <div class="card">
-      <div class="card-label">${escapeHtml(c.label)}</div>
-      <div class="card-value ${escapeHtml(c.cls)}">${escapeHtml(c.value)}</div>
-      <div class="card-sub">${escapeHtml(c.sub)}</div>
-    </div>
-  `).join('');
-}
-
-// ── イベントテーブル ──────────────────────────────────────
-async function loadEvents() {
-  const includePing = showPing ? 1 : 0;
-  const events = await fetch(`/api/events?limit=200&include_ping=${includePing}`)
-    .then(r => r.ok ? r.json() : [])
-    .catch(() => []);
-  const body = document.getElementById('events-body');
-
-  if (!events.length) {
-    body.innerHTML = '<tr><td colspan="3" class="empty">イベントなし</td></tr>';
-    return;
-  }
-
-  body.innerHTML = events.map(e => {
-    const isPingOk = e.event === 'ping_cycle' && e.router_ok !== false && e.external_ok !== false;
-    return `
-    <tr class="${isPingOk ? 'ping-ok' : ''}">
-      <td style="white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--muted)">${escapeHtml(fmtTs(e.timestamp))}</td>
-      <td><span class="badge ${escapeHtml(badgeClass(e.event))}">${escapeHtml(e.event || '')}</span></td>
-      <td>${fmtKV(e)}</td>
-    </tr>`;
-  }).join('');
-}
-
-// ── 再起動テーブル ────────────────────────────────────────
-async function loadReboots() {
-  const reboots = await fetch('/api/reboots').then(r => r.json()).catch(() => []);
-  const body = document.getElementById('reboots-body');
-
-  if (!reboots.length) {
-    body.innerHTML = '<tr><td colspan="4" class="empty">再起動記録なし</td></tr>';
-    return;
-  }
-
-  function fmtReason(reason) {
-    const meta = (REBOOT_REASONS.reasons && REBOOT_REASONS.reasons[reason]) || REBOOT_REASONS.default;
-    return `<span class="badge ${escapeHtml(meta.badge)}">${escapeHtml(meta.short)}</span>`;
-  }
-
-  body.innerHTML = reboots.map(r => `
-    <tr>
-      <td style="white-space:nowrap;color:var(--muted)">${escapeHtml(fmtTs(r.timestamp))}</td>
-      <td>${escapeHtml(r.attempt ?? '-')} 回目</td>
-      <td>${escapeHtml(r.off_duration_seconds ?? '-')} 秒</td>
-      <td>${fmtReason(r.reason)}</td>
-    </tr>
-  `).join('');
-}
-
-function togglePing() {
-  showPing = !showPing;
-  document.getElementById('toggle-ping').textContent =
-    showPing ? 'ping_cycle を隠す' : 'ping_cycle を表示';
-  loadEvents();
-}
-
-let isRefreshing = false;
-
-async function refresh() {
-  if (isRefreshing) return;
-  isRefreshing = true;
-  clearInterval(countdownTimer);
-  try {
-    await Promise.all([loadSummary(), loadEvents(), loadReboots()]);
-  } finally {
-    isRefreshing = false;
-    resetCountdown();
-  }
-}
-
-function resetCountdown() {
-  countdown = 30;
-  document.getElementById('refresh-countdown').textContent = countdown;
-  clearInterval(countdownTimer);
-  countdownTimer = setInterval(() => {
-    countdown = Math.max(0, countdown - 1);
-    document.getElementById('refresh-countdown').textContent = countdown;
-    if (countdown <= 0) { refresh(); }
-  }, 1000);
-}
-
-refresh();
-</script>
+<script id="dashboard-meta" type="application/json">__DASHBOARD_META__</script>
+<script src="/static/app.js" defer></script>
 </body>
 </html>
