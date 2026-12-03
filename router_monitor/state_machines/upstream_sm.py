@@ -6,8 +6,38 @@ router_ok が True であるものの、external_ok が False の状態が
 ログ出力と通知のみを行います。
 """
 
+from __future__ import annotations
+
 from enum import Enum
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Optional
+
+from router_monitor.logging_utils import noop_event_logger
+from router_monitor.state_machines.presenter import (
+    format_upstream_down,
+    format_upstream_recovered,
+)
+from router_monitor.types import EventLogger, NotifyFn
+
+if TYPE_CHECKING:
+    from router_monitor.config import Config
+
+
+def effective_upstream_reboot_after(
+    normal_seconds: int,
+    limited_seconds: Optional[int],
+    limited_active: bool,
+) -> int:
+    """上流長時間不通による再起動待機秒数を一元算出する。
+
+    `normal_seconds <= 0` の場合は上流再起動機能が無効のため `0` を返す。
+    `limited_active=True`（NetworkManager が `limited`）かつ `limited_seconds > 0` の場合は
+    短縮待機秒数を返し、それ以外は `normal_seconds` を返す。
+    """
+    if normal_seconds <= 0:
+        return 0
+    if limited_active and limited_seconds is not None and limited_seconds > 0:
+        return limited_seconds
+    return normal_seconds
 
 
 class UpstreamState(str, Enum):
@@ -20,42 +50,60 @@ class UpstreamStateMachine:
         self,
         fail_threshold: int = 6,
         upstream_reboot_after_seconds: int = 0,
-        logger: Optional[Callable] = None,
-        notifier: Optional[Callable] = None,
-    ):
+        upstream_reboot_after_seconds_limited: Optional[int] = None,
+        logger: Optional[EventLogger] = None,
+        notifier: Optional[NotifyFn] = None,
+    ) -> None:
         self.fail_threshold = fail_threshold
         self.upstream_reboot_after_seconds = upstream_reboot_after_seconds
-        self.log = logger or (lambda event, **kw: None)
-        self.notify = notifier or (lambda msg: None)
+        self.upstream_reboot_after_seconds_limited = upstream_reboot_after_seconds_limited
+        self.log: EventLogger = logger or noop_event_logger
+        self.notify: NotifyFn = notifier or (lambda msg: None)
 
         self.state = UpstreamState.NORMAL
         self.fail_count = 0
         self._notified = False
 
-    def tick(self, router_ok: bool, external_ok: bool) -> None:
+    @classmethod
+    def from_config(
+        cls,
+        cfg: Config,
+        *,
+        logger: Optional[EventLogger] = None,
+        notifier: Optional[NotifyFn] = None,
+    ) -> UpstreamStateMachine:
+        """設定オブジェクトから UpstreamStateMachine を構築するファクトリ。"""
+        return cls(
+            fail_threshold=cfg.thresholds.fail_threshold,
+            upstream_reboot_after_seconds=cfg.thresholds.upstream_reboot_after_seconds,
+            upstream_reboot_after_seconds_limited=cfg.thresholds.upstream_reboot_after_seconds_limited,
+            logger=logger,
+            notifier=notifier,
+        )
+
+    def tick(
+        self,
+        router_ok: bool,
+        external_ok: bool,
+        nm_connectivity: Optional[str] = None,
+    ) -> None:
         if router_ok and not external_ok:
             self.fail_count += 1
             if self.fail_count >= self.fail_threshold and self.state != UpstreamState.DOWN:
                 self.state = UpstreamState.DOWN
                 self.log("upstream_down", router_ok=True, external_ok=False)
                 if not self._notified:
-                    if self.upstream_reboot_after_seconds > 0:
-                        wait_min = max(1, self.upstream_reboot_after_seconds // 60)
-                        msg = (
-                            "⚠️ ルーターは生存していますが、"
-                            f"外部回線が不通です。(継続時は約{wait_min}分後に再起動を試行します)"
-                        )
-                    else:
-                        msg = (
-                            "⚠️ ルーターは生存していますが、"
-                            "上流回線が不通です。再起動は行いません。"
-                        )
-                    self.notify(msg)
+                    effective_wait = effective_upstream_reboot_after(
+                        self.upstream_reboot_after_seconds,
+                        self.upstream_reboot_after_seconds_limited,
+                        nm_connectivity == "limited",
+                    )
+                    self.notify(format_upstream_down(effective_wait))
                     self._notified = True
         elif external_ok:
             if self.state == UpstreamState.DOWN:
                 self.log("upstream_recovered")
-                self.notify("✅ 上流回線が復旧しました")
+                self.notify(format_upstream_recovered())
             self.state = UpstreamState.NORMAL
             self.fail_count = 0
             self._notified = False

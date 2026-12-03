@@ -101,11 +101,8 @@ def test_missing_required_key_raises():
         config_path = _write(tmp, "config.yaml", broken_yaml)
         env_path = _write(tmp, ".env", VALID_ENV)
 
-        try:
+        with pytest.raises(ValueError, match="必須の設定キーが不足しています"):
             load_config(config_path, env_path)
-            assert False, "expected ValueError"
-        except ValueError as e:
-            assert "必須の設定キーが不足しています" in str(e)
 
 
 def test_missing_ha_token_raises():
@@ -113,11 +110,8 @@ def test_missing_ha_token_raises():
         config_path = _write(tmp, "config.yaml", VALID_YAML)
         env_path = _write(tmp, ".env", "")  # no HA_TOKEN
 
-        try:
+        with pytest.raises(ValueError, match="HA_TOKEN"):
             load_config(config_path, env_path)
-            assert False, "expected ValueError"
-        except ValueError as e:
-            assert "HA_TOKEN" in str(e)
 
 
 def test_discord_enabled_without_webhook_does_not_raise():
@@ -156,11 +150,8 @@ def test_empty_config_file_raises():
         config_path = _write(tmp, "config.yaml", "")
         env_path = _write(tmp, ".env", VALID_ENV)
 
-        try:
+        with pytest.raises(ValueError, match="空|empty"):
             load_config(config_path, env_path)
-            assert False, "expected ValueError"
-        except ValueError as e:
-            assert "空" in str(e) or "empty" in str(e)
 
 
 def test_validation_rejects_non_positive_numbers():
@@ -296,5 +287,420 @@ def test_validation_rejects_invalid_ha_quiet_hours_and_upstream_combo():
         bad_vis = VALID_YAML.replace("misskey_enabled: false", "misskey_enabled: false\n  misskey_visibility: 'friends'")
         with pytest.raises(ValueError, match="misskey_visibility"):
             load_config(_write(tmp, "bad_vis.yaml", bad_vis), env_path)
+
+
+def test_invalid_yaml_syntax_raises_value_error():
+    with tempfile.TemporaryDirectory() as tmp:
+        config_path = _write(tmp, "broken.yaml", "ping_targets: [unterminated\n")
+        env_path = _write(tmp, ".env", VALID_ENV)
+        with pytest.raises(ValueError, match="config.yaml の構文が不正です"):
+            load_config(config_path, env_path)
+
+
+@pytest.mark.parametrize(
+    "bad_ip",
+    ['""', '"   "', '"-c"', '"192.168.0.1 192.168.0.2"', '" 192.168.0.1 "', '"192.168.0.1\\nfoo"', "null", "123"],
+)
+def test_validation_rejects_invalid_router_lan_ip(bad_ip):
+    with tempfile.TemporaryDirectory() as tmp:
+        env_path = _write(tmp, ".env", VALID_ENV)
+        bad_yaml = VALID_YAML.replace('"192.168.0.1"', bad_ip)
+        with pytest.raises(ValueError, match="router_lan_ip"):
+            load_config(_write(tmp, "c.yaml", bad_yaml), env_path)
+
+
+@pytest.mark.parametrize(
+    "bad_ext",
+    [
+        "    - null\n",
+        "    - 123\n",
+        '    - ""\n',
+        '    - "-W"\n',
+        '    - "1.1.1.1 8.8.8.8"\n',
+        '    - "1.1.1.1\\tfoo"\n',
+    ],
+)
+def test_validation_rejects_invalid_external_targets(bad_ext):
+    with tempfile.TemporaryDirectory() as tmp:
+        env_path = _write(tmp, ".env", VALID_ENV)
+        bad_yaml = VALID_YAML.replace('    - "1.1.1.1"\n    - "8.8.8.8"\n', bad_ext)
+        with pytest.raises(ValueError, match="ping_targets.external"):
+            load_config(_write(tmp, "c.yaml", bad_yaml), env_path)
+
+
+def test_arp_interface_null_normalizes_to_empty_and_invalid_rejected():
+    with tempfile.TemporaryDirectory() as tmp:
+        env_path = _write(tmp, ".env", VALID_ENV)
+
+        null_iface_yaml = VALID_YAML.replace('interface: "wlan0"', "interface: null")
+        cfg = load_config(_write(tmp, "null_iface.yaml", null_iface_yaml), env_path)
+        assert cfg.arp.interface == ""
+
+        for bad_iface in ['"../etc/passwd"', '".."', '"-f"', '"eth0;id"', '"eth 0"']:
+            bad_yaml = VALID_YAML.replace('"wlan0"', bad_iface)
+            with pytest.raises(ValueError, match="arp.interface"):
+                load_config(_write(tmp, "bad_iface.yaml", bad_yaml), env_path)
+
+
+@pytest.mark.parametrize(
+    "bad_entity",
+    [
+        '"../services/switch"',
+        '"switch.plug?foo=1"',
+        '"switch.plug#frag"',
+        '"SWITCH.PLUG"',
+        '"switchonly"',
+        '"switch.a.b"',
+        '"switch.plug/extra"',
+    ],
+)
+def test_validation_rejects_invalid_entity_id(bad_entity):
+    with tempfile.TemporaryDirectory() as tmp:
+        env_path = _write(tmp, ".env", VALID_ENV)
+        bad_yaml = VALID_YAML.replace('"switch.switchbot_plug_router"', bad_entity)
+        with pytest.raises(ValueError, match="entity_id"):
+            load_config(_write(tmp, "c.yaml", bad_yaml), env_path)
+
+
+@pytest.mark.parametrize("bad_url", ['"http://"', '"https:///path"', '"http://:8123"', '"http://[::1"', '"http://host/a b"'])
+def test_validation_rejects_malformed_base_url(bad_url):
+    with tempfile.TemporaryDirectory() as tmp:
+        env_path = _write(tmp, ".env", VALID_ENV)
+        bad_yaml = VALID_YAML.replace('"http://localhost:8123"', bad_url)
+        with pytest.raises(ValueError, match="base_url"):
+            load_config(_write(tmp, "c.yaml", bad_yaml), env_path)
+
+
+def test_validation_rejects_invalid_notify_urls_and_control_char_tokens():
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = _write(tmp, "config.yaml", VALID_YAML)
+
+        # DISCORD_WEBHOOK_URL without hostname when discord_enabled=true
+        env_bad_discord = _write(tmp, "d.env", "HA_TOKEN=tok\nDISCORD_WEBHOOK_URL=http://\n")
+        with pytest.raises(ValueError, match="DISCORD_WEBHOOK_URL"):
+            load_config(cfg_path, env_bad_discord)
+
+        # MISSKEY_INSTANCE_URL invalid scheme when misskey_enabled=true
+        mk_yaml = VALID_YAML.replace("misskey_enabled: false", "misskey_enabled: true")
+        mk_cfg = _write(tmp, "mk.yaml", mk_yaml)
+        env_bad_mk = _write(tmp, "m.env", "HA_TOKEN=tok\nMISSKEY_INSTANCE_URL=ftp://misskey.io\n")
+        with pytest.raises(ValueError, match="MISSKEY_INSTANCE_URL"):
+            load_config(mk_cfg, env_bad_mk)
+
+        # Control characters in HA_TOKEN / MISSKEY_API_TOKEN
+        env_empty = _write(tmp, "empty.env", "")
+        os.environ["HA_TOKEN"] = "tok\r\ninjected"
+        with pytest.raises(ValueError, match="HA_TOKEN"):
+            load_config(cfg_path, env_empty)
+
+        os.environ["HA_TOKEN"] = "clean_token"
+        os.environ["MISSKEY_API_TOKEN"] = "mk\ntok"
+        with pytest.raises(ValueError, match="MISSKEY_API_TOKEN"):
+            load_config(cfg_path, env_empty)
+
+        # Also verify NUL byte (\x00) rejected via env loader
+        os.environ.pop("MISSKEY_API_TOKEN", None)
+        from unittest.mock import patch
+
+        with patch(
+            "router_monitor.config._load_env_values",
+            return_value={"HA_TOKEN": "clean_token", "MISSKEY_API_TOKEN": "mk\x00tok"},
+        ):
+            with pytest.raises(ValueError, match="MISSKEY_API_TOKEN"):
+                load_config(cfg_path, env_empty)
+
+
+@pytest.mark.parametrize(
+    "old,new,match",
+    [
+        ("discord_enabled: true", 'discord_enabled: "false"', "notify.discord_enabled"),
+        ("misskey_enabled: false", 'misskey_enabled: "true"', "notify.misskey_enabled"),
+        ("discord_enabled: true", 'discord_enabled: true\n  quiet_hours_enabled: "false"', "notify.quiet_hours_enabled"),
+        ("arp:\n  enabled: true", 'arp:\n  enabled: "false"', "arp.enabled"),
+    ],
+)
+def test_validation_rejects_non_bool_booleans(old, new, match):
+    with tempfile.TemporaryDirectory() as tmp:
+        env_path = _write(tmp, ".env", VALID_ENV)
+        bad_yaml = VALID_YAML.replace(old, new, 1)
+        with pytest.raises(ValueError, match=match):
+            load_config(_write(tmp, "c.yaml", bad_yaml), env_path)
+
+
+def test_validation_rejects_invalid_or_duplicate_log_paths():
+    with tempfile.TemporaryDirectory() as tmp:
+        env_path = _write(tmp, ".env", VALID_ENV)
+
+        for bad_val in ["null", "123", '""', '"   "']:
+            bad_ev = VALID_YAML.replace('"data/events.jsonl"', bad_val)
+            with pytest.raises(ValueError, match="logging.events_path"):
+                load_config(_write(tmp, "bad_ev.yaml", bad_ev), env_path)
+
+            bad_rb = VALID_YAML.replace('"data/reboots.jsonl"', bad_val)
+            with pytest.raises(ValueError, match="logging.reboots_path"):
+                load_config(_write(tmp, "bad_rb.yaml", bad_rb), env_path)
+
+        dup_yaml = VALID_YAML.replace('"data/reboots.jsonl"', '"./data/events.jsonl"')
+        with pytest.raises(ValueError, match="同じパス"):
+            load_config(_write(tmp, "dup.yaml", dup_yaml), env_path)
+
+
+def test_resolve_path_does_not_silently_fallback_on_explicit_missing_env(monkeypatch):
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = _write(tmp, "config.yaml", VALID_YAML)
+        monkeypatch.chdir(tmp)
+
+        # Explicit relative ".env" does not exist in tmp -> must NOT fallback to project_root/.env
+        with pytest.raises(ValueError, match="HA_TOKEN"):
+            load_config(cfg_path, ".env")
+
+        # Explicit missing custom env path -> must NOT fallback to project_root
+        with pytest.raises(ValueError, match="HA_TOKEN"):
+            load_config(cfg_path, "nonexistent.env")
+
+        # Explicit missing config path in empty subdir -> raises FileNotFoundError (no fallback to project_root/config.yaml)
+        empty_sub = Path(tmp) / "empty_sub"
+        empty_sub.mkdir()
+        monkeypatch.chdir(empty_sub)
+        with pytest.raises(FileNotFoundError):
+            load_config("config.yaml", ".env")
+
+
+def test_default_load_config_still_resolves_project_root_when_omitted(monkeypatch, tmp_path):
+    from router_monitor.config import _resolve_path
+
+    fake_root = tmp_path / "proj"
+    fake_root.mkdir()
+    (fake_root / ".env").write_text("HA_TOKEN=root_tok\n", encoding="utf-8")
+
+    other_dir = tmp_path / "elsewhere"
+    other_dir.mkdir()
+    monkeypatch.chdir(other_dir)
+
+    assert _resolve_path(".env", base_dir=fake_root, allow_fallback=True) == (fake_root / ".env").resolve()
+    assert _resolve_path(".env", base_dir=fake_root, allow_fallback=False) == (other_dir / ".env").resolve()
+
+
+def test_load_config_require_secrets_false_allows_missing_env_and_tokens(tmp_path):
+    cfg_path = _write(tmp_path, "config.yaml", VALID_YAML)
+    missing_env = str(tmp_path / "does_not_exist.env")
+
+    # require_secrets=True (default) rejects missing HA_TOKEN
+    with pytest.raises(ValueError, match="HA_TOKEN"):
+        load_config(cfg_path, missing_env)
+
+    # require_secrets=False succeeds without .env or HA_TOKEN
+    cfg = load_config(cfg_path, missing_env, require_secrets=False)
+    assert cfg.home_assistant.token == ""
+    assert cfg.ping_targets.router_lan_ip == "192.168.0.1"
+    assert cfg.thresholds.fail_threshold == 6
+    assert cfg.notify.discord_enabled is True
+    assert cfg.notify.discord_webhook_url == ""
+
+    # Still validates config.yaml structure even with require_secrets=False
+    bad_yaml = VALID_YAML.replace("interval_seconds: 30", "interval_seconds: 0")
+    bad_cfg = _write(tmp_path, "bad.yaml", bad_yaml)
+    with pytest.raises(ValueError, match="interval_seconds"):
+        load_config(bad_cfg, missing_env, require_secrets=False)
+
+
+def test_daily_report_time_default_custom_and_validation(tmp_path):
+    env_path = _write(tmp_path, ".env", VALID_ENV)
+
+    # Default is "08:00"
+    cfg_default = load_config(_write(tmp_path, "default.yaml", VALID_YAML), env_path)
+    assert cfg_default.notify.daily_report_time == "08:00"
+
+    # Custom valid HH:MM
+    custom_yaml = VALID_YAML.replace(
+        "misskey_enabled: false",
+        'misskey_enabled: false\n  daily_report_time: "09:30"',
+    )
+    cfg_custom = load_config(_write(tmp_path, "custom.yaml", custom_yaml), env_path)
+    assert cfg_custom.notify.daily_report_time == "09:30"
+
+    # Invalid values rejected
+    for bad_val in ['"25:00"', '"8:00"', '"invalid"', "null", "480"]:
+        bad_yaml = VALID_YAML.replace(
+            "misskey_enabled: false",
+            f"misskey_enabled: false\n  daily_report_time: {bad_val}",
+        )
+        with pytest.raises(ValueError, match="daily_report_time"):
+            load_config(_write(tmp_path, "bad_time.yaml", bad_yaml), env_path)
+
+
+def test_state_events_path_default_custom_and_validation(tmp_path):
+    from router_monitor.config import LoggingConfig
+
+    env_path = _write(tmp_path, ".env", VALID_ENV)
+
+    # Omitted -> auto-derived Path next to events_path
+    cfg_default = load_config(_write(tmp_path, "default.yaml", VALID_YAML), env_path)
+    assert isinstance(cfg_default.logging.state_events_path, Path)
+    assert cfg_default.logging.state_events_path == Path(cfg_default.logging.events_path).with_name(
+        "state_events.jsonl"
+    )
+
+    # Direct LoggingConfig construction auto-derives state_events_path as Path
+    direct_lc = LoggingConfig(events_path=str(tmp_path / "ev.jsonl"), reboots_path=str(tmp_path / "rb.jsonl"))
+    assert direct_lc.state_events_path == tmp_path / "state_events.jsonl"
+
+    # Explicit custom state_events_path
+    custom_yaml = VALID_YAML.replace(
+        'reboots_path: "data/reboots.jsonl"',
+        'reboots_path: "data/reboots.jsonl"\n  state_events_path: "data/important.jsonl"',
+    )
+    cfg_custom = load_config(_write(tmp_path, "custom.yaml", custom_yaml), env_path)
+    assert isinstance(cfg_custom.logging.state_events_path, Path)
+    assert cfg_custom.logging.state_events_path == tmp_path / "data" / "important.jsonl"
+
+    # Invalid values rejected
+    for bad_val in ["null", "123", '""', '"   "']:
+        bad_yaml = VALID_YAML.replace(
+            'reboots_path: "data/reboots.jsonl"',
+            f'reboots_path: "data/reboots.jsonl"\n  state_events_path: {bad_val}',
+        )
+        with pytest.raises(ValueError, match="state_events_path"):
+            load_config(_write(tmp_path, "bad_se.yaml", bad_yaml), env_path)
+
+    # Duplicate with events_path or reboots_path rejected
+    dup_ev_yaml = VALID_YAML.replace(
+        'reboots_path: "data/reboots.jsonl"',
+        'reboots_path: "data/reboots.jsonl"\n  state_events_path: "./data/events.jsonl"',
+    )
+    with pytest.raises(ValueError, match="state_events_path"):
+        load_config(_write(tmp_path, "dup_ev.yaml", dup_ev_yaml), env_path)
+
+    dup_rb_yaml = VALID_YAML.replace(
+        'reboots_path: "data/reboots.jsonl"',
+        'reboots_path: "data/reboots.jsonl"\n  state_events_path: "./data/reboots.jsonl"',
+    )
+    with pytest.raises(ValueError, match="state_events_path"):
+        load_config(_write(tmp_path, "dup_rb.yaml", dup_rb_yaml), env_path)
+
+
+def test_config_yaml_example_loads_in_readonly_mode(tmp_path):
+    example_path = Path(__file__).resolve().parent.parent / "config.yaml.example"
+    cfg = load_config(str(example_path), str(tmp_path / "none.env"), require_secrets=False)
+    assert cfg.notify.daily_report_time == "08:00"
+    assert isinstance(cfg.logging.state_events_path, Path)
+    assert cfg.logging.state_events_path.name == "state_events.jsonl"
+
+
+def test_config_does_not_import_cli_utils():
+    import ast
+
+    cfg_src = Path(__file__).resolve().parent.parent / "router_monitor" / "config.py"
+    tree = ast.parse(cfg_src.read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    assert "router_monitor.cli_utils" not in imported
+    assert "router_monitor.env" in imported
+
+
+def test_diagnose_config_env_only_without_dotenv_file(tmp_path, monkeypatch):
+    from router_monitor.config import ConfigDiagnostic, diagnose_config
+
+    (tmp_path / "data").mkdir()
+    cfg_yaml = VALID_YAML.replace("switch.switchbot_plug_router", "switch.my_plug").replace(
+        "discord_enabled: true", "discord_enabled: false"
+    )
+    cfg_path = _write(tmp_path, "config.yaml", cfg_yaml)
+    missing_env = str(tmp_path / "no_such.env")
+
+    monkeypatch.setenv("HA_TOKEN", "env_only_token")
+    cfg, diags = diagnose_config(cfg_path, missing_env)
+    assert cfg is not None
+    assert all(isinstance(d, ConfigDiagnostic) for d in diags)
+    assert not any(d.level == "error" for d in diags)
+    assert any(d.category == "env_file" and d.level == "ok" for d in diags)
+    assert any(d.category == "ha_token" and d.level == "ok" for d in diags)
+
+
+def test_diagnose_config_validates_yaml_even_when_ha_token_missing(tmp_path):
+    from router_monitor.config import diagnose_config
+
+    bad_yaml = VALID_YAML.replace("interval_seconds: 30", "interval_seconds: 0")
+    cfg_path = _write(tmp_path, "config.yaml", bad_yaml)
+    env_path = _write(tmp_path, ".env", "")
+    if os.name == "posix":
+        os.chmod(env_path, 0o600)
+
+    cfg, diags = diagnose_config(cfg_path, env_path)
+    assert cfg is None
+    assert any(d.category == "ha_token" and d.level == "error" for d in diags)
+    assert any(d.category == "config_validation" and d.level == "error" and "interval_seconds" in d.message for d in diags)
+
+
+def test_diagnose_config_rejects_directories_for_config_and_env(tmp_path):
+    from router_monitor.config import diagnose_config
+
+    cfg_dir = tmp_path / "cfg_dir"
+    env_dir = tmp_path / "env_dir"
+    cfg_dir.mkdir()
+    env_dir.mkdir()
+
+    cfg, diags = diagnose_config(str(cfg_dir), str(env_dir))
+    assert cfg is None
+    assert any(d.category == "env_file" and d.level == "error" and "ディレクトリ" in d.message for d in diags)
+    assert any(d.category == "config_file" and d.level == "error" and "ディレクトリ" in d.message for d in diags)
+
+
+def test_diagnose_config_warns_on_non_loopback_plaintext_http_urls(tmp_path):
+    from router_monitor.config import diagnose_config
+
+    (tmp_path / "data").mkdir()
+    yaml_http = (
+        VALID_YAML.replace("http://localhost:8123", "http://192.168.0.10:8123")
+        .replace("misskey_enabled: false", "misskey_enabled: true")
+    )
+    env_http = (
+        "HA_TOKEN=real_tok\n"
+        "DISCORD_WEBHOOK_URL=http://discord.example.com/api/webhooks/1/2\n"
+        "MISSKEY_API_TOKEN=mk_tok\n"
+        "MISSKEY_INSTANCE_URL=http://misskey.example.com\n"
+    )
+    cfg_path = _write(tmp_path, "config.yaml", yaml_http)
+    env_path = _write(tmp_path, ".env", env_http)
+    if os.name == "posix":
+        os.chmod(env_path, 0o600)
+
+    cfg, diags = diagnose_config(cfg_path, env_path)
+    assert cfg is not None
+    sec_warns = [d.message for d in diags if d.category == "transport_security" and d.level == "warn"]
+    assert any("home_assistant.base_url" in m for m in sec_warns)
+    assert any("DISCORD_WEBHOOK_URL" in m for m in sec_warns)
+    assert any("MISSKEY_INSTANCE_URL" in m for m in sec_warns)
+
+    # Loopback http://localhost:8123 should NOT trigger transport_security warning
+    yaml_local = VALID_YAML.replace("discord_enabled: true", "discord_enabled: false")
+    cfg_local = _write(tmp_path, "local.yaml", yaml_local)
+    _, diags_local = diagnose_config(cfg_local, env_path)
+    assert not any(d.category == "transport_security" for d in diags_local)
+
+
+def test_diagnose_config_checks_log_directory_writability(tmp_path):
+    from unittest.mock import patch
+    from router_monitor.config import diagnose_config
+
+    log_dir = tmp_path / "data"
+    log_dir.mkdir()
+    cfg_path = _write(tmp_path, "config.yaml", VALID_YAML)
+    env_path = _write(tmp_path, ".env", VALID_ENV)
+    if os.name == "posix":
+        os.chmod(env_path, 0o600)
+
+    with patch("router_monitor.config.os.access", return_value=False):
+        cfg, diags = diagnose_config(cfg_path, env_path)
+    assert cfg is not None
+    assert any(d.category == "logging_dir" and d.level == "error" and "書き込み権限" in d.message for d in diags)
+
+
+
 
 

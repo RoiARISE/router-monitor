@@ -638,7 +638,7 @@ def test_down_cancel_to_normal_does_not_notify_stability_or_reset_external_timer
     # 実際に外部も回復したタイミングで初めてセッション終了・通知される
     sm.tick(router_ok=True, external_ok=True)
     assert sm.retry_count == 0
-    assert any("1回目でネット安定" in m for m in notifications)
+    assert any("復旧を確認しました（1回目の再起動でネット安定）" in m for m in notifications)
 
 
 def test_natural_recovery_after_relay_failure_only_does_not_say_zero_retries():
@@ -705,3 +705,639 @@ def test_power_cycle_request_timeout_increments_relay_fail_not_retry_count():
     assert sm.state == RouterState.FAILED
     assert sm.retry_count == 0
     assert sm.relay_fail_count == 1
+
+
+# -- C-2: relay_stuck_off 検出・緊急通知・最優先 ensure_on 復旧 -------------
+
+class StuckOffFakeRelay:
+    def __init__(self, ensure_on_fail_n_times: int = 0):
+        self.ensure_on_fail_n_times = ensure_on_fail_n_times
+        self.power_cycle_calls = 0
+        self.ensure_on_calls = 0
+
+    def power_cycle(self, off_duration: int) -> None:
+        self.power_cycle_calls += 1
+        err = RuntimeError("failed to turn back on")
+        err.on_recovery_failed = True  # type: ignore[attr-defined]
+        raise err
+
+    def ensure_on(self) -> None:
+        self.ensure_on_calls += 1
+        if self.ensure_on_calls <= self.ensure_on_fail_n_times:
+            raise RuntimeError("HA still unreachable")
+
+
+def test_perform_power_cycle_on_recovery_failed_sets_relay_stuck_off_and_urgent_notify():
+    events = []
+    notifications = []
+    relay = StuckOffFakeRelay()
+    sm, _ = make_sm(
+        relay=relay,
+        fail_threshold=2,
+        logger=lambda ev, **kw: events.append((ev, kw)),
+        notifier=lambda msg: notifications.append(msg),
+    )
+
+    run_failures(sm, 2)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.POWER_CYCLE_REQUEST
+
+    ok = sm.perform_power_cycle()
+    assert ok is False
+    assert sm.state == RouterState.FAILED
+    assert sm.relay_stuck_off is True
+    assert any(ev == "relay_stuck_off_detected" for ev, _ in events)
+    assert len(notifications) == 1
+    assert "緊急" in notifications[0]
+    assert "電源OFF" in notifications[0]
+    assert not any("ルーター復旧失敗" in m for m in notifications)
+
+
+def test_try_recover_stuck_off_retries_and_recovers_without_failed_resume_wait():
+    events = []
+    notifications = []
+    clock = FakeClock()
+    relay = StuckOffFakeRelay(ensure_on_fail_n_times=1)
+    sm, _ = make_sm(
+        relay=relay,
+        clock=clock,
+        fail_threshold=2,
+        cooldown_seconds=60,
+        failed_resume_seconds=300,
+        verify_success_required=2,
+        logger=lambda ev, **kw: events.append((ev, kw)),
+        notifier=lambda msg: notifications.append(msg),
+    )
+
+    run_failures(sm, 2)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.perform_power_cycle() is False
+    assert sm.relay_stuck_off is True
+    assert sm.state == RouterState.FAILED
+
+    # failed_resume_seconds(300s) を待たずに 10s 後すぐ再試行 -> 1回目は失敗
+    clock.advance(10)
+    assert sm.try_recover_stuck_off() is False
+    assert sm.relay_stuck_off is True
+    assert sm.state == RouterState.FAILED
+    assert relay.ensure_on_calls == 1
+    assert any(ev == "relay_stuck_off_recovery_failed" for ev, _ in events)
+
+    # さらに 10s 後に再試行 -> 2回目で ON 復旧成功！
+    clock.advance(10)
+    assert sm.try_recover_stuck_off() is True
+    assert sm.relay_stuck_off is False
+    assert relay.ensure_on_calls == 2
+    assert sm.state == RouterState.POWER_CYCLE_WAIT
+    assert any(ev == "relay_stuck_off_recovered" for ev, _ in events)
+    assert any("ON復旧に成功" in m for m in notifications)
+
+    # クールダウン経過後に VERIFYING → NORMAL へ復帰できる
+    clock.advance(60)
+    sm.tick(router_ok=True, external_ok=True)
+    assert sm.state == RouterState.VERIFYING
+    sm.tick(router_ok=True, external_ok=True)
+    sm.tick(router_ok=True, external_ok=True)
+    assert sm.state == RouterState.NORMAL
+
+
+def test_relay_stuck_off_prevents_new_power_cycle_request():
+    relay = StuckOffFakeRelay()
+    sm, _ = make_sm(relay=relay, fail_threshold=2)
+    sm.relay_stuck_off = True
+
+    run_failures(sm, 2)
+    assert sm.state == RouterState.DOWN
+
+    # relay_stuck_off 中は DOWN から POWER_CYCLE_REQUEST へ進まず、再 turn_off を防ぐ
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.DOWN
+    assert sm.awaiting_power_cycle is False
+    assert relay.power_cycle_calls == 0
+
+
+# -- Phase 3: H-5, H-6, H-7, M-2, L-2, H-4 ---------------------------------
+
+def test_upstream_prolonged_requires_router_ok_and_resets_after_power_cycle():
+    """H-5: upstream_prolonged は router_ok=True かつ external_ok=False のみで発火し、
+    電源サイクル実行後に _external_down_since がリセットされること。"""
+    relay = FakeRelay()
+    clock = FakeClock()
+    sm, _ = make_sm(
+        relay=relay,
+        clock=clock,
+        fail_threshold=6,
+        upstream_reboot_after_seconds=600,
+    )
+
+    sm.tick(router_ok=True, external_ok=False)
+    clock.advance(600)
+
+    # router_ok=False かつ external_ok=False のときは upstream_prolonged と誤認しない
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.NORMAL
+    assert sm.fail_count == 1
+
+    # router_ok=True かつ external_ok=False なら upstream_prolonged で DOWN になる
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.DOWN
+    assert sm.reboot_reason == "upstream_prolonged"
+
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.POWER_CYCLE_REQUEST
+    assert sm.perform_power_cycle() is True
+    assert sm._external_down_since is None
+
+
+def test_session_reset_clears_external_down_since():
+    """H-5: session_reset_seconds 経過時のセッションリセットで _external_down_since も再起算されること。"""
+    clock = FakeClock()
+    sm, _ = make_sm(
+        clock=clock,
+        max_retry=1,
+        failed_resume_seconds=100,
+        session_reset_seconds=600,
+    )
+    sm.state = RouterState.FAILED
+    sm._failed_since = clock.now
+    sm._session_start_time = clock.now
+    sm._external_down_since = clock.now
+    sm.retry_count = 1
+
+    clock.advance(600)
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.SUSPECT
+    assert sm.retry_count == 0
+    assert sm._external_down_since is None
+
+
+def test_normal_recovery_after_down_cancel_clears_session_start_time():
+    """H-6: DOWN → キャンセルで NORMAL に戻ったあと自然回復した際に _session_start_time が残留しないこと。"""
+    clock = FakeClock(start=100.0)
+    sm, _ = make_sm(clock=clock, fail_threshold=2)
+
+    run_failures(sm, 2)
+    assert sm.state == RouterState.DOWN
+    assert sm._session_start_time == 100.0
+
+    # ルーター応答・外部不通でキャンセル → NORMAL (retry_count=0, relay_fail_count=0)
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.NORMAL
+    assert sm._session_start_time == 100.0
+
+    # 自然回復 (True, True) で _session_start_time がクリアされること
+    clock.advance(30)
+    sm.tick(router_ok=True, external_ok=True)
+    assert sm.state == RouterState.NORMAL
+    assert sm._session_start_time is None
+
+
+def test_down_contradictory_ping_skips_power_cycle():
+    """H-7: DOWN 状態で矛盾結果 (router_ok=False, external_ok=True) のときは電源サイクルを実行しないこと。"""
+    events = []
+    relay = FakeRelay()
+    sm, _ = make_sm(
+        relay=relay,
+        fail_threshold=2,
+        logger=lambda ev, **kw: events.append((ev, kw)),
+    )
+
+    run_failures(sm, 2)
+    assert sm.state == RouterState.DOWN
+
+    sm.tick(router_ok=False, external_ok=True)
+    assert sm.state == RouterState.DOWN
+    assert sm.awaiting_power_cycle is False
+    assert relay.calls == 0
+    assert any(ev == "contradictory_ping_in_down_skipping_power_cycle" for ev, _ in events)
+
+    # 次の tick で正常確認できたら電源サイクルなしで NORMAL へ復帰
+    sm.tick(router_ok=True, external_ok=True)
+    assert sm.state == RouterState.NORMAL
+    assert relay.calls == 0
+
+
+def test_verifying_flapping_times_out_after_verify_timeout_seconds():
+    """M-2: VERIFYING 中に成功/失敗がフラッピングし続けても verify_timeout_seconds で DOWN へ戻ること。"""
+    events = []
+    clock = FakeClock()
+    sm, _ = make_sm(
+        clock=clock,
+        fail_threshold=6,
+        cooldown_seconds=30,
+        verify_success_required=3,
+        verify_timeout_seconds=120,
+        logger=lambda ev, **kw: events.append((ev, kw)),
+    )
+
+    run_failures(sm, 6)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.perform_power_cycle() is True
+
+    clock.advance(30)
+    sm.tick(router_ok=True, external_ok=True)
+    assert sm.state == RouterState.VERIFYING  # entered_verifying at t=30
+
+    # 30s おきに成功/失敗を交互に繰り返し、連続失敗にも連続成功にも達しない状況を作る
+    clock.advance(30)  # elapsed=30
+    sm.tick(router_ok=True, external_ok=True)
+    assert sm.state == RouterState.VERIFYING
+
+    clock.advance(30)  # elapsed=60
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.VERIFYING
+
+    clock.advance(30)  # elapsed=90
+    sm.tick(router_ok=True, external_ok=True)
+    assert sm.state == RouterState.VERIFYING
+
+    clock.advance(30)  # elapsed=120 >= verify_timeout_seconds(120)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.DOWN
+    assert any(ev == "verifying_duration_exceeded_returning_to_down" for ev, _ in events)
+
+
+def test_down_cancels_upstream_prolonged_when_host_link_drops():
+    """L-2: upstream_prolonged で DOWN 後にホスト側 NIC がダウンした場合は電源サイクルを中止すること。"""
+    events = []
+    relay = FakeRelay()
+    clock = FakeClock()
+    host_up = [True]
+    sm, _ = make_sm(
+        relay=relay,
+        clock=clock,
+        upstream_reboot_after_seconds=600,
+        host_link_ok=lambda: host_up[0],
+        logger=lambda ev, **kw: events.append((ev, kw)),
+    )
+
+    sm.tick(router_ok=True, external_ok=False)
+    clock.advance(600)
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.DOWN
+    assert sm.reboot_reason == "upstream_prolonged"
+    saved_down_since = sm._external_down_since
+
+    # 電源サイクル要求直前にホスト NIC がダウン
+    host_up[0] = False
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.NORMAL
+    assert sm.awaiting_power_cycle is False
+    assert relay.calls == 0
+    assert sm._external_down_since == saved_down_since
+    assert any(ev == "host_link_down_cancelling_upstream_power_cycle" for ev, _ in events)
+
+
+def test_restore_last_reboot_elapsed_enforces_reboot_lock():
+    """H-4: restore_last_reboot_elapsed で設定した経過秒数に基づき reboot_lock_seconds が有効になること。"""
+    clock = FakeClock(start=0.0)
+    sm, _ = make_sm(clock=clock, reboot_lock_seconds=300)
+
+    # 負数や NaN/inf は無視される
+    sm.restore_last_reboot_elapsed(-10.0)
+    sm.restore_last_reboot_elapsed(float("nan"))
+    sm.restore_last_reboot_elapsed(float("inf"))
+    assert sm.last_reboot_time is None
+    assert sm._can_reboot() is True
+
+    # 100 秒前に再起動済みとして復元 -> 残り 200 秒はロックされる
+    sm.restore_last_reboot_elapsed(100.0)
+    assert sm._can_reboot() is False
+
+    clock.advance(199.0)
+    assert sm._can_reboot() is False
+
+    clock.advance(1.0)
+    assert sm._can_reboot() is True
+
+
+# -- Phase 4B: H-15 / H-19 通知文面・失敗原因・urgent 送信互換 --------------
+
+def test_failed_notifications_include_cause_resume_time_and_send_urgent():
+    """H-15/H-19: FAILED 通知および relay_stuck_off 緊急通知が urgent=True で送られ、
+    失敗原因（リトライ上限 / HA到達不可 / HA認証失敗 / プラグ操作失敗）と再開目安時間を含むこと。"""
+    from router_monitor.relay.home_assistant import (
+        HomeAssistantAuthError,
+        HomeAssistantUnreachable,
+        RelayOperationFailed,
+    )
+
+    class ErrorRelay:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def power_cycle(self, off_duration: int) -> None:
+            raise self.exc
+
+    for exc, expected_label in [
+        (HomeAssistantUnreachable("conn refused"), "HA到達不可"),
+        (HomeAssistantAuthError("401"), "HA認証失敗"),
+        (RelayOperationFailed("still on"), "プラグ操作失敗"),
+    ]:
+        sent = []
+
+        def recorder(msg, *, urgent=False):
+            sent.append((msg, urgent))
+
+        sm, _ = make_sm(
+            relay=ErrorRelay(exc),
+            fail_threshold=2,
+            failed_resume_seconds=300,
+            notifier=recorder,
+        )
+        run_failures(sm, 2)
+        sm.tick(router_ok=False, external_ok=False)
+        assert sm.perform_power_cycle() is False
+        assert len(sent) == 1
+        msg, is_urgent = sent[0]
+        assert is_urgent is True
+        assert expected_label in msg
+        assert "約5分後" in msg
+
+    # リトライ上限到達
+    sent_retry = []
+    sm_retry, _ = make_sm(
+        fail_threshold=2,
+        max_retry=1,
+        failed_resume_seconds=120,
+        notifier=lambda msg, **kw: sent_retry.append((msg, kw.get("urgent", False))),
+    )
+    sm_retry.retry_count = 1
+    run_failures(sm_retry, 2)
+    sm_retry.tick(router_ok=False, external_ok=False)
+    assert sm_retry.state == RouterState.FAILED
+    assert len(sent_retry) == 1
+    assert sent_retry[0][1] is True
+    assert "リトライ上限到達" in sent_retry[0][0]
+    assert "約2分後" in sent_retry[0][0]
+
+    # relay_stuck_off 緊急通知も urgent=True で送信される
+    sent_stuck = []
+    sm_stuck, _ = make_sm(
+        relay=StuckOffFakeRelay(),
+        fail_threshold=2,
+        notifier=lambda msg, **kw: sent_stuck.append((msg, kw.get("urgent", False))),
+    )
+    run_failures(sm_stuck, 2)
+    sm_stuck.tick(router_ok=False, external_ok=False)
+    assert sm_stuck.perform_power_cycle() is False
+    assert len(sent_stuck) == 1
+    assert sent_stuck[0][1] is True
+    assert "緊急" in sent_stuck[0][0]
+
+
+def test_send_notify_falls_back_cleanly_for_one_arg_notifier():
+    """1引数 lambda notifier に対して urgent=True 通知を送っても TypeError を起こさないこと。"""
+    sent = []
+    sm, _ = make_sm(
+        relay=StuckOffFakeRelay(),
+        fail_threshold=2,
+        notifier=lambda msg: sent.append(msg),
+    )
+    run_failures(sm, 2)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.perform_power_cycle() is False
+    assert len(sent) == 1
+    assert "緊急" in sent[0]
+
+
+# -- Phase 5B: プレゼンタ・明示ディスパッチ・from_config・relay=None 防御 ---
+
+def test_presenter_pure_formatting_functions():
+    from router_monitor.relay.home_assistant import (
+        HomeAssistantAuthError,
+        HomeAssistantUnreachable,
+        RelayOperationFailed,
+    )
+    from router_monitor.state_machines.presenter import (
+        classify_relay_failure_reason,
+        format_power_cycle_executed,
+        format_relay_stuck_off_detected,
+        format_relay_stuck_off_recovered,
+        format_resume_interval,
+        format_router_failed,
+        format_router_recovered,
+    )
+
+    assert classify_relay_failure_reason(HomeAssistantUnreachable("x")) == "HA到達不可"
+    assert classify_relay_failure_reason(HomeAssistantAuthError("x")) == "HA認証失敗"
+    assert classify_relay_failure_reason(RelayOperationFailed("x")) == "プラグ操作失敗"
+
+    assert format_resume_interval(0) == "次回サイクル"
+    assert format_resume_interval(45) == "約45秒後"
+    assert format_resume_interval(300) == "約5分後"
+
+    assert "2回目の再起動でネット安定" in format_router_recovered(2)
+    assert "自然回復" in format_router_recovered(0)
+    assert "HA認証失敗" in format_router_failed("HA認証失敗", 1, 300)
+    assert "約5分後" in format_router_failed("HA認証失敗", 1, 300)
+    assert "緊急" in format_relay_stuck_off_detected()
+    assert "ON復旧に成功" in format_relay_stuck_off_recovered()
+    assert "🔁 ルーターを再起動しました（テスト）\n本日: 1回" == format_power_cycle_executed(
+        "（テスト）", "本日: 1回"
+    )
+
+
+def test_explicit_dispatch_table_and_power_cycle_command():
+    from router_monitor.state_machines.router_sm import PowerCycleCommand
+
+    sm, _ = make_sm(fail_threshold=2, off_duration_seconds=40)
+    assert set(sm._handlers.keys()) == set(RouterState)
+    assert sm.pending_power_cycle_command() is None
+
+    run_failures(sm, 2)
+    sm.tick(router_ok=False, external_ok=False)
+    cmd = sm.pending_power_cycle_command()
+    assert cmd == PowerCycleCommand(
+        off_duration_seconds=40,
+        reason="router_unresponsive",
+        attempt=1,
+    )
+    assert sm.execute_power_cycle() is True
+    assert sm.state == RouterState.POWER_CYCLE_WAIT
+
+
+def test_router_sm_from_config(tmp_path):
+    from router_monitor.config import (
+        ArpConfig,
+        Config,
+        HomeAssistantConfig,
+        LoggingConfig,
+        NotifyConfig,
+        PingTargets,
+        PowerCycle,
+        Thresholds,
+    )
+
+    cfg = Config(
+        ping_targets=PingTargets(router_lan_ip="192.168.0.1", external=["1.1.1.1"]),
+        thresholds=Thresholds(
+            fail_threshold=5,
+            cooldown_seconds=80,
+            reboot_lock_seconds=240,
+            max_retry=4,
+            verify_success_required=3,
+            failed_resume_seconds=180,
+            upstream_reboot_after_seconds=600,
+            upstream_reboot_after_seconds_limited=180,
+            session_reset_seconds=1200,
+        ),
+        interval_seconds=30,
+        power_cycle=PowerCycle(off_duration_seconds=25),
+        home_assistant=HomeAssistantConfig(
+            base_url="http://localhost:8123",
+            entity_id="switch.test",
+            request_timeout_seconds=10,
+            retries=1,
+            retry_interval_seconds=1,
+            token="dummy",
+        ),
+        notify=NotifyConfig(discord_enabled=False, misskey_enabled=False),
+        logging=LoggingConfig(
+            events_path=str(tmp_path / "events.jsonl"),
+            reboots_path=str(tmp_path / "reboots.jsonl"),
+        ),
+        arp=ArpConfig(enabled=False),
+    )
+
+    sm = RouterStateMachine.from_config(cfg, relay=FakeRelay())
+    assert sm.fail_threshold == 5
+    assert sm.cooldown_seconds == 80
+    assert sm.reboot_lock_seconds == 240
+    assert sm.max_retry == 4
+    assert sm.verify_success_required == 3
+    assert sm.failed_resume_seconds == 180
+    assert sm.off_duration_seconds == 25
+    assert sm.upstream_reboot_after_seconds == 600
+    assert sm.upstream_reboot_after_seconds_limited == 180
+    assert sm.session_reset_seconds == 1200
+    assert sm.verify_timeout_seconds == 360.0  # max(300, 3 * 30 * 4)
+
+
+def test_perform_power_cycle_raises_when_relay_is_none():
+    """relay=None のまま perform_power_cycle() を呼んだ場合、リレー障害へ偽装せず RuntimeError を送出すること。"""
+    import pytest
+
+    sm = RouterStateMachine(fail_threshold=2, relay=None)
+    run_failures(sm, 2)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.POWER_CYCLE_REQUEST
+
+    with pytest.raises(RuntimeError, match="relay is not configured"):
+        sm.perform_power_cycle()
+
+    assert sm.relay_fail_count == 0
+    assert sm.state == RouterState.POWER_CYCLE_REQUEST
+
+
+# -- PARTIAL 解消: H-4 永続化・H-20 execute_power_cycle(cmd) ----------------
+
+def test_export_and_restore_persisted_state_round_trip():
+    """H-4: retry_count / relay_fail_count / _session_start_time / relay_stuck_off / last_reboot_time を
+    クラッシュ跨ぎでエクスポート＆復元できること。"""
+    clock1 = FakeClock(start=500.0)
+    sm1, _ = make_sm(
+        clock=clock1,
+        reboot_lock_seconds=300,
+        session_reset_seconds=1800,
+    )
+    sm1.state = RouterState.FAILED
+    sm1.retry_count = 2
+    sm1.relay_fail_count = 1
+    sm1.relay_stuck_off = True
+    sm1.last_reboot_time = 420.0        # 80 秒前に再起動
+    sm1._session_start_time = 200.0     # 300 秒前にセッション開始
+
+    exported = sm1.export_persisted_state(now_epoch=1_700_000_500.0)
+    assert exported["state"] == RouterState.FAILED.value
+    assert exported["retry_count"] == 2
+    assert exported["relay_fail_count"] == 1
+    assert exported["relay_stuck_off"] is True
+    assert exported["last_reboot_epoch"] == 1_700_000_420.0
+    assert exported["session_start_epoch"] == 1_700_000_200.0
+
+    # 20 秒後に別プロセスとして起動（monotonic は 10.0 から再スタート）
+    clock2 = FakeClock(start=10.0)
+    sm2, _ = make_sm(
+        clock=clock2,
+        reboot_lock_seconds=300,
+        session_reset_seconds=1800,
+    )
+    assert sm2.restore_persisted_state(exported, now_epoch=1_700_000_520.0) is True
+    assert sm2.state == RouterState.FAILED
+    assert sm2.retry_count == 2
+    assert sm2.relay_fail_count == 1
+    assert sm2.relay_stuck_off is True
+    # 合計 100 秒経過なので残り 200 秒はロックされる
+    assert sm2._can_reboot() is False
+    clock2.advance(199.0)
+    assert sm2._can_reboot() is False
+    clock2.advance(1.0)
+    assert sm2._can_reboot() is True
+    # セッション開始は 320 秒前として復元されている
+    assert sm2._session_start_time == -310.0
+
+
+def test_restore_persisted_state_guards_future_ntp_timestamps_and_corrupt_values():
+    """H-4: NTP 逆行による未来時刻・破損値・期限切れセッションでも安全に無視・クランプすること。"""
+    clock = FakeClock(start=100.0)
+    sm, _ = make_sm(clock=clock, reboot_lock_seconds=300, session_reset_seconds=1800)
+
+    # 非辞書は False
+    assert sm.restore_persisted_state("corrupt") is False  # type: ignore[arg-type]
+
+    # 未来時刻・不正型・負数は安全に無視される
+    bad_payload = {
+        "last_reboot_epoch": 1_700_001_000.0,     # 未来時刻 (now=1_700_000_000)
+        "session_start_epoch": 1_700_002_000.0,   # 未来時刻
+        "retry_count": -5,
+        "relay_fail_count": "invalid",
+        "relay_stuck_off": "yes",
+        "state": "POWER_CYCLE_REQUEST",
+    }
+    assert sm.restore_persisted_state(bad_payload, now_epoch=1_700_000_000.0) is False
+    assert sm.last_reboot_time is None
+    assert sm._session_start_time is None
+    assert sm.retry_count == 0
+    assert sm.relay_fail_count == 0
+    assert sm.relay_stuck_off is False
+    assert sm.state == RouterState.NORMAL
+
+    # セッション期限超過 (2000s >= 1800s) の古い retry_count は引き継がない
+    expired_payload = {
+        "session_start_epoch": 1_700_000_000.0 - 2000.0,
+        "retry_count": 3,
+        "relay_fail_count": 2,
+        "relay_stuck_off": False,
+        "state": RouterState.FAILED.value,
+    }
+    sm2, _ = make_sm(clock=clock, reboot_lock_seconds=300, session_reset_seconds=1800)
+    sm2.restore_persisted_state(expired_payload, now_epoch=1_700_000_000.0)
+    assert sm2.retry_count == 0
+    assert sm2.relay_fail_count == 0
+    assert sm2.state == RouterState.NORMAL
+
+
+def test_execute_power_cycle_with_explicit_command():
+    """H-20: pending_power_cycle_command() で得た PowerCycleCommand を execute_power_cycle(cmd) へ渡して実行できること。"""
+    class RecordingRelay:
+        def __init__(self):
+            self.durations = []
+
+        def power_cycle(self, off_duration: int) -> None:
+            self.durations.append(off_duration)
+
+    relay = RecordingRelay()
+    sm, _ = make_sm(relay=relay, fail_threshold=2, off_duration_seconds=35)
+    run_failures(sm, 2)
+    sm.tick(router_ok=False, external_ok=False)
+
+    cmd = sm.pending_power_cycle_command()
+    assert cmd is not None
+    assert sm.execute_power_cycle(cmd) is True
+    assert relay.durations == [35]
+    assert sm.state == RouterState.POWER_CYCLE_WAIT
+
+
+
+

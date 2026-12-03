@@ -87,3 +87,103 @@ def test_notification_mentions_reboot_when_configured():
     assert "10分後" in notified[0]
 
 
+def test_notification_uses_limited_wait_when_nm_connectivity_is_limited():
+    """H-19: nm_connectivity='limited' かつ upstream_reboot_after_seconds_limited 設定時は
+    短縮待機時間（分）を正確に表示すること。"""
+    notified = []
+    sm = UpstreamStateMachine(
+        fail_threshold=2,
+        upstream_reboot_after_seconds=600,
+        upstream_reboot_after_seconds_limited=180,
+        notifier=lambda msg: notified.append(msg),
+    )
+    sm.tick(router_ok=True, external_ok=False, nm_connectivity="limited")
+    sm.tick(router_ok=True, external_ok=False, nm_connectivity="limited")
+    assert len(notified) == 1
+    assert "約3分後" in notified[0]
+
+
+def test_notification_uses_normal_wait_when_nm_connectivity_not_limited():
+    notified = []
+    sm = UpstreamStateMachine(
+        fail_threshold=2,
+        upstream_reboot_after_seconds=600,
+        upstream_reboot_after_seconds_limited=180,
+        notifier=lambda msg: notified.append(msg),
+    )
+    sm.tick(router_ok=True, external_ok=False, nm_connectivity="none")
+    sm.tick(router_ok=True, external_ok=False, nm_connectivity="none")
+    assert len(notified) == 1
+    assert "約10分後" in notified[0]
+
+
+# -- Phase 5B: 閾値一元化・プレゼンタ・from_config ---------------------------
+
+def test_effective_upstream_reboot_after_single_source_of_truth():
+    from router_monitor.state_machines.upstream_sm import effective_upstream_reboot_after
+
+    assert effective_upstream_reboot_after(0, 180, True) == 0
+    assert effective_upstream_reboot_after(-10, 180, True) == 0
+    assert effective_upstream_reboot_after(600, 180, False) == 600
+    assert effective_upstream_reboot_after(600, 180, True) == 180
+    assert effective_upstream_reboot_after(600, 0, True) == 600
+    assert effective_upstream_reboot_after(600, None, True) == 600
+
+
+def test_upstream_presenter_and_from_config(tmp_path):
+    from router_monitor.config import (
+        ArpConfig,
+        Config,
+        HomeAssistantConfig,
+        LoggingConfig,
+        NotifyConfig,
+        PingTargets,
+        PowerCycle,
+        Thresholds,
+    )
+    from router_monitor.state_machines.presenter import (
+        format_upstream_down,
+        format_upstream_recovered,
+    )
+
+    assert "約3分後" in format_upstream_down(180)
+    assert "再起動は行いません" in format_upstream_down(0)
+    assert "上流回線が復旧" in format_upstream_recovered()
+
+    cfg = Config(
+        ping_targets=PingTargets(router_lan_ip="192.168.0.1", external=["1.1.1.1"]),
+        thresholds=Thresholds(
+            fail_threshold=4,
+            cooldown_seconds=60,
+            reboot_lock_seconds=300,
+            max_retry=3,
+            verify_success_required=3,
+            upstream_reboot_after_seconds=600,
+            upstream_reboot_after_seconds_limited=180,
+        ),
+        interval_seconds=30,
+        power_cycle=PowerCycle(off_duration_seconds=30),
+        home_assistant=HomeAssistantConfig(
+            base_url="http://localhost:8123",
+            entity_id="switch.test",
+            request_timeout_seconds=10,
+            retries=1,
+            retry_interval_seconds=1,
+            token="dummy",
+        ),
+        notify=NotifyConfig(discord_enabled=False, misskey_enabled=False),
+        logging=LoggingConfig(
+            events_path=str(tmp_path / "events.jsonl"),
+            reboots_path=str(tmp_path / "reboots.jsonl"),
+        ),
+        arp=ArpConfig(enabled=False),
+    )
+
+    sm = UpstreamStateMachine.from_config(cfg)
+    assert sm.fail_threshold == 4
+    assert sm.upstream_reboot_after_seconds == 600
+    assert sm.upstream_reboot_after_seconds_limited == 180
+
+
+
+
