@@ -1,6 +1,6 @@
 import json
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from router_monitor.logging_utils import (
@@ -170,7 +170,7 @@ def test_get_daily_ping_stats_ignores_missing_timestamp_and_formats():
         ]
         events_path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
 
-        dt = datetime(2026, 6, 20, 12, 0, 0)
+        dt = datetime(2026, 6, 20, 12, 0, 0, tzinfo=timezone(timedelta(hours=9)))
         stats = get_daily_ping_stats(str(events_path), dt)
         assert stats == {"total_cycles": 2, "router_false": 1, "external_false": 1}
 
