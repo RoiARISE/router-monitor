@@ -1,6 +1,7 @@
 # secrets & local config
 .env
 .dashboard.env
+.public-status.env
 config.yaml
 
 # runtime data
@@ -16,6 +17,7 @@ data/.*.tmp
 systemd/router-monitor.service
 systemd/router-monitor-dashboard.service
 systemd/router-monitor-dashboard-local.service
+systemd/router-monitor-public-push.service
 systemd/*.bak
 
 # python

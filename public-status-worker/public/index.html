@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Network &amp; Router Status</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+<header>
+  <div class="header-inner">
+    <div class="logo">
+      <span class="logo-icon" aria-hidden="true">📡</span>
+      <h1>Network &amp; Router Status</h1>
+    </div>
+    <div class="header-right">
+      <div class="status-meta">
+        <div class="dot paused" id="status-dot"></div>
+        <span class="monitor-pill muted" id="monitor-pill">確認中...</span>
+        <span id="last-updated">最終更新: --</span>
+        <span id="countdown-wrap">次回更新 <span id="refresh-countdown">60</span>s</span>
+      </div>
+      <div class="header-actions">
+        <button class="icon-btn" id="btn-refresh" type="button" title="今すぐ更新">↻ 更新</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="banner banner-error" id="error-banner" role="alert"></div>
+  <div class="banner banner-warn" id="stale-banner" role="status"></div>
+
+  <div class="summary-bar">
+    <h2>📊 監視サマリー</h2>
+    <span class="summary-date" id="summary-date">--</span>
+  </div>
+
+  <div class="cards" id="summary-cards"></div>
+
+  <section class="section" id="section-quality">
+    <div class="section-header">
+      <div class="section-title">
+        <h2>🌐 回線品質</h2>
+        <span class="count-pill" id="quality-status-pill">--</span>
+      </div>
+    </div>
+    <div class="quality-empty hidden" id="quality-empty">データなし（品質監視データはまだ利用できません）</div>
+    <div class="cards quality-cards" id="quality-cards"></div>
+    <div class="quality-bars hidden" id="quality-bars"></div>
+  </section>
+
+  <section class="section" id="section-charts">
+    <div class="section-header">
+      <div class="section-title">
+        <h2>📈 回線品質推移</h2>
+      </div>
+      <div class="section-controls">
+        <div class="seg-group" role="group" aria-label="グラフ表示期間">
+          <button class="seg-btn active" type="button" data-range="24h">24h</button>
+          <button class="seg-btn" type="button" data-range="7d">7d</button>
+        </div>
+      </div>
+    </div>
+    <div class="charts-grid" id="charts-grid">
+      <div class="chart-card">
+        <div class="chart-header">
+          <span class="chart-title">RTT 応答時間 (ms)</span>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-swatch swatch-router"></span>LAN Ping</span>
+            <span class="legend-item"><span class="legend-swatch swatch-v4"></span>外部 IPv4</span>
+            <span class="legend-item"><span class="legend-swatch swatch-v6"></span>外部 IPv6</span>
+            <span class="legend-item"><span class="legend-swatch swatch-reboot"></span>再起動</span>
+          </div>
+        </div>
+        <div class="chart-svg-host" id="chart-rtt"></div>
+        <div class="chart-readout" id="readout-rtt">グラフ上にカーソルを合わせると詳細を表示します</div>
+      </div>
+
+      <div class="chart-card">
+        <div class="chart-header">
+          <span class="chart-title">パケットロス率 (%)</span>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-swatch swatch-router"></span>LAN Ping</span>
+            <span class="legend-item"><span class="legend-swatch swatch-v4"></span>外部 IPv4</span>
+            <span class="legend-item"><span class="legend-swatch swatch-v6"></span>外部 IPv6</span>
+          </div>
+        </div>
+        <div class="chart-svg-host" id="chart-loss"></div>
+        <div class="chart-readout" id="readout-loss">グラフ上にカーソルを合わせると詳細を表示します</div>
+      </div>
+
+      <div class="chart-card">
+        <div class="chart-header">
+          <span class="chart-title">ジッター (ms)</span>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-swatch swatch-router"></span>LAN Ping</span>
+            <span class="legend-item"><span class="legend-swatch swatch-v4"></span>外部 IPv4</span>
+            <span class="legend-item"><span class="legend-swatch swatch-v6"></span>外部 IPv6</span>
+          </div>
+        </div>
+        <div class="chart-svg-host" id="chart-jitter"></div>
+        <div class="chart-readout" id="readout-jitter">グラフ上にカーソルを合わせると詳細を表示します</div>
+      </div>
+
+      <div class="chart-card">
+        <div class="chart-header">
+          <span class="chart-title">DNS &amp; HTTP 応答時間 (ms)</span>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-swatch swatch-dns-router"></span>ルーター DNS</span>
+            <span class="legend-item"><span class="legend-swatch swatch-dns-ext"></span>外部 DNS</span>
+            <span class="legend-item"><span class="legend-swatch swatch-http"></span>HTTP</span>
+          </div>
+        </div>
+        <div class="chart-svg-host" id="chart-dns-http"></div>
+        <div class="chart-readout" id="readout-dns-http">グラフ上にカーソルを合わせると詳細を表示します</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="section-incidents">
+    <div class="section-header">
+      <div class="section-title">
+        <h2>⚠️ 直近の障害・品質イベント</h2>
+        <span class="count-pill" id="incidents-count">0</span>
+      </div>
+    </div>
+    <div class="tbl-wrap tbl-wrap-incidents">
+      <table id="incidents-table">
+        <thead>
+          <tr>
+            <th>発生日時</th>
+            <th>復旧日時</th>
+            <th>継続時間</th>
+            <th>種別</th>
+            <th>重要度</th>
+            <th>状態</th>
+          </tr>
+        </thead>
+        <tbody id="incidents-tbody">
+          <tr><td class="empty" colspan="6">読み込み中...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section" id="section-reboots">
+    <div class="section-header">
+      <div class="section-title">
+        <h2>🔁 直近の再起動履歴</h2>
+        <span class="count-pill" id="reboots-count">0</span>
+      </div>
+    </div>
+    <div class="tbl-wrap tbl-wrap-reboots">
+      <table id="reboots-table">
+        <thead>
+          <tr>
+            <th>実行日時</th>
+            <th>理由</th>
+          </tr>
+        </thead>
+        <tbody id="reboots-tbody">
+          <tr><td class="empty" colspan="2">読み込み中...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <p>プライバシー保護のため、IPアドレス・ホスト名・個別の監視対象および詳細なシステムログは省略されています。</p>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>

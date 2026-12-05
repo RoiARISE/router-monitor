@@ -1,0 +1,44 @@
+[Unit]
+Description=Router Monitor Public Status Snapshot Pusher
+After=network-online.target router-monitor.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# ========================================================================
+# 公開ステータスページ (Cloudflare Workers) への定期スナップショット送信
+# 以下のパス・ユーザー名を自分の環境に合わせて書き換えてください。
+# 送信先 URL / トークン / 送信間隔は .public-status.env (chmod 600) に記述します。
+# ========================================================================
+
+WorkingDirectory=/path/to/router-monitor
+EnvironmentFile=/path/to/router-monitor/.public-status.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/path/to/router-monitor/.venv/bin/python3 /path/to/router-monitor/publish_public_status.py \
+    --config /path/to/router-monitor/config.yaml \
+    --loop
+
+Restart=always
+RestartSec=15
+
+User=your_user
+Group=your_user
+
+# Hardening: ログ・SQLite DB の読み取り専用（書き込み・監視本体秘密鍵・root権限は不要）
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+# 監視本体 (.env) およびローカルダッシュボード (.dashboard.env) の秘密情報を遮断する
+InaccessiblePaths=-/path/to/router-monitor/.env -/path/to/router-monitor/.dashboard.env
+
+[Install]
+WantedBy=multi-user.target
