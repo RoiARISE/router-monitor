@@ -1,10 +1,10 @@
 import subprocess
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from router_monitor.checkers import ping, ping_with_rtt, arp_check
+from router_monitor.checkers import arp_check, ping, ping_with_rtt
 
 
 def _completed(returncode, stdout="", stderr=""):
@@ -103,8 +103,9 @@ def test_arp_check_unexpected_exception_returns_none():
 
 
 def test_host_link_ok_up_and_down():
-    from router_monitor.checkers import host_link_ok
     from unittest.mock import mock_open
+
+    from router_monitor.checkers import host_link_ok
 
     # operstate が "up"
     with patch("builtins.open", mock_open(read_data="up\n")):

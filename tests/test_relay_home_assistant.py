@@ -1,12 +1,12 @@
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
 
 from router_monitor.relay.home_assistant import (
-    RelayController,
-    HomeAssistantUnreachable,
     HomeAssistantAuthError,
+    HomeAssistantUnreachable,
+    RelayController,
     RelayOperationFailed,
 )
 

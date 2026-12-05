@@ -8,10 +8,10 @@ IPアドレス・ホスト名・機密キー・ペイロードサイズ上限を
 
 from __future__ import annotations
 
-from datetime import datetime
 import ipaddress
 import json
 import re
+from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 

@@ -17,11 +17,12 @@ import math
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, time as dtime
+from datetime import datetime
+from datetime import time as dtime
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence
 
 from router_monitor.logging_utils import EventLogger, noop_event_logger
-from router_monitor.notify.discord import DiscordNotifier, MAX_RETRY_AFTER_SECONDS
+from router_monitor.notify.discord import MAX_RETRY_AFTER_SECONDS, DiscordNotifier
 from router_monitor.notify.misskey import MisskeyNotifier
 
 _log = logging.getLogger(__name__)
@@ -139,7 +140,7 @@ class Notifier:
         enabled: true でも資格情報が未設定の場合は警告を出してスキップする。
         サービスはクラッシュしない。
         """
-        channels = []
+        channels: List[NotificationChannel] = []
 
         if notify_config.discord_enabled:
             if notify_config.discord_webhook_url:

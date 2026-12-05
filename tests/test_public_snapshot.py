@@ -4,11 +4,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import json
 import logging
-from pathlib import Path
 import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
@@ -28,7 +28,6 @@ from router_monitor.public_snapshot import (
 )
 from router_monitor.storage.sqlite_store import SqliteStore, iso_from_ts
 from tests.conftest import make_config
-
 
 JST = timezone(timedelta(hours=9))
 

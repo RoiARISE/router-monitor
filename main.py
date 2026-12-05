@@ -24,27 +24,27 @@ import signal
 import sys
 import threading
 import time
-from datetime import date, datetime, time as dtime, timedelta
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
-fcntl: Any = None
-try:
-    import fcntl as _fcntl
-    fcntl = _fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    pass
-
-from router_monitor.cli_utils import add_config_args
-from router_monitor.config import load_config, Config
-from router_monitor.events import format_reboot_reason_notify
 from router_monitor.checkers import (
-    ping_targets_parallel,
     arp_check,
+    bluetooth_powered,
     host_link_ok,
     nm_connectivity,
-    bluetooth_powered,
+    ping_targets_parallel,
 )
+from router_monitor.cli_utils import add_config_args
+from router_monitor.config import Config, load_config
+from router_monitor.events import format_reboot_reason_notify
+from router_monitor.logging_utils import (
+    JsonlLogger,
+    load_jsonl_reverse,
+    read_jsonl_reverse_iter,
+)
+from router_monitor.notify import Notifier
 from router_monitor.probes import (
     ProbeResult,
     check_dns_targets,
@@ -53,27 +53,28 @@ from router_monitor.probes import (
     ping_targets_detailed,
 )
 from router_monitor.quality import QualityEvaluator
-from router_monitor.scheduler import TaskScheduler
-from router_monitor.storage import SqliteStore
-from router_monitor.state_machines.presenter import format_power_cycle_executed
-from router_monitor.state_machines.router_sm import RouterStateMachine, RouterState
-from router_monitor.state_machines.upstream_sm import UpstreamState, UpstreamStateMachine
 from router_monitor.relay.home_assistant import RelayController
-from router_monitor.notify import Notifier
-from router_monitor.logging_utils import (
-    JsonlLogger,
-    load_jsonl_reverse,
-    read_jsonl_reverse_iter,
-)
+from router_monitor.scheduler import TaskScheduler
+from router_monitor.state_machines.presenter import format_power_cycle_executed
+from router_monitor.state_machines.router_sm import RouterState, RouterStateMachine
+from router_monitor.state_machines.upstream_sm import UpstreamState, UpstreamStateMachine
 from router_monitor.stats import (
     calc_daily_max_scan,
     calc_success_rate,
-    get_reboot_stats,
+    format_daily_stability_message,
     format_stats_message,
     get_daily_ping_stats,
     get_daily_quality_stats,
-    format_daily_stability_message,
+    get_reboot_stats,
 )
+from router_monitor.storage import SqliteStore
+
+fcntl: Any = None
+try:
+    import fcntl as _fcntl
+    fcntl = _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    pass
 
 # Local fallback logger, separate from the JSON Lines event log, so that
 # even if JsonlLogger itself fails (e.g. disk full) operators can still
@@ -172,7 +173,7 @@ def _attach_syslog_mirror(
             except Exception as exc:
                 syslog.warning("failed to mirror event %s to sqlite: %s", event, exc)
 
-    setattr(jlog, "log_event", _mirrored_log_event)
+    cast(Any, jlog).log_event = _mirrored_log_event
 
 
 class _OnlineAwareNotifierAdapter:

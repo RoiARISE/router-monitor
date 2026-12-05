@@ -75,6 +75,7 @@ def test_add_config_args_default_and_custom_help():
 
 def test_load_env_values_fallback_parser_and_error_handling(tmp_path):
     from unittest.mock import patch
+
     from router_monitor import cli_utils
 
     env_file = tmp_path / ".env"
@@ -123,7 +124,8 @@ def test_load_env_values_fallback_parser_and_error_handling(tmp_path):
 
 
 def test_env_module_reexports_and_types_module(tmp_path):
-    from router_monitor import cli_utils, env, types as rm_types
+    from router_monitor import cli_utils, env
+    from router_monitor import types as rm_types
 
     assert cli_utils.PROJECT_ROOT == env.PROJECT_ROOT
     env_file = tmp_path / ".env"

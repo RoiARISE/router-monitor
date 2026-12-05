@@ -1,15 +1,15 @@
 import base64
-from datetime import datetime, timedelta
 import gzip
 import http.client
 import json
 import logging
-from pathlib import Path
 import re
 import socket
 import threading
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 

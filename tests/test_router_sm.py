@@ -1,4 +1,4 @@
-from router_monitor.state_machines.router_sm import RouterStateMachine, RouterState
+from router_monitor.state_machines.router_sm import RouterState, RouterStateMachine
 
 
 class FakeClock:
@@ -203,7 +203,7 @@ def test_max_retry_then_failed_skips_further_power_cycles():
     sm, clock = make_sm(max_retry=3, reboot_lock_seconds=10, cooldown_seconds=10)
     relay = sm.relay
 
-    for attempt in range(3):
+    for _attempt in range(3):
         run_failures(sm, 6)
         sm.tick(router_ok=False, external_ok=False)
         assert sm.state == RouterState.POWER_CYCLE_REQUEST
@@ -1036,8 +1036,8 @@ def test_failed_notifications_include_cause_resume_time_and_send_urgent():
     ]:
         sent = []
 
-        def recorder(msg, *, urgent=False):
-            sent.append((msg, urgent))
+        def recorder(msg, *, urgent=False, _sent=sent):
+            _sent.append((msg, urgent))
 
         sm, _ = make_sm(
             relay=ErrorRelay(exc),

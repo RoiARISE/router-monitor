@@ -23,10 +23,10 @@ ROUTER_NORMAL -> ROUTER_DOWN -> POWER_CYCLE_REQUEST
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import inspect
 import math
 import time
+from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -280,8 +280,10 @@ class RouterStateMachine:
         if not math.isfinite(epoch):
             return False
 
-        def _is_nonneg_int(val: Any) -> bool:
-            return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+        def _as_nonneg_int(val: Any) -> Optional[int]:
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                return val
+            return None
 
         def _elapsed_from_epoch(raw: Any) -> Optional[float]:
             if not isinstance(raw, (int, float)) or isinstance(raw, bool):
@@ -315,13 +317,13 @@ class RouterStateMachine:
 
         # 3. retry_count / relay_fail_count
         if not session_expired:
-            raw_retry = data.get("retry_count")
-            if _is_nonneg_int(raw_retry):
-                self.retry_count = raw_retry
+            retry_val = _as_nonneg_int(data.get("retry_count"))
+            if retry_val is not None:
+                self.retry_count = retry_val
                 restored = True
-            raw_relay_fail = data.get("relay_fail_count")
-            if _is_nonneg_int(raw_relay_fail):
-                self.relay_fail_count = raw_relay_fail
+            relay_fail_val = _as_nonneg_int(data.get("relay_fail_count"))
+            if relay_fail_val is not None:
+                self.relay_fail_count = relay_fail_val
                 restored = True
 
         # 4. relay_stuck_off (電源 OFF 放置フラグは最優先で復元)

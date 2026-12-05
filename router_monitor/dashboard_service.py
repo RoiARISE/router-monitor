@@ -7,18 +7,17 @@ HTTP トランスポート（ソケット・ヘッダ・認証・圧縮）から
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import json
 import logging
-from pathlib import Path
 import threading
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from router_monitor.config import Config
-from router_monitor.storage.sqlite_store import SqliteStore, iso_from_ts
 from router_monitor.events import (
     DEFAULT_REBOOT_REASON_META,
     EVENT_BADGES,
@@ -44,6 +43,7 @@ from router_monitor.stats import (
     get_latest_ping_status,
     get_reboot_stats,
 )
+from router_monitor.storage.sqlite_store import SqliteStore, iso_from_ts
 
 MAX_EVENTS_LIMIT = 1000
 MAX_EVENTS_SCAN = DEFAULT_MAX_EVENTS_SCAN

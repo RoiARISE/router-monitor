@@ -7,10 +7,10 @@ Discord 通知と同じ失敗処理の方針：
 1つの失敗が他をブロックしないようにしている。
 """
 
-from collections.abc import Mapping
-from email.utils import parsedate_to_datetime
 import math
 import time
+from collections.abc import Mapping
+from email.utils import parsedate_to_datetime
 from typing import Any, Optional
 
 import requests

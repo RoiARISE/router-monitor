@@ -156,31 +156,28 @@ def _is_ping_cycle_raw(raw_line: bytes) -> bool:
     return b'"ping_cycle"' in raw_line
 
 
-def _is_non_bool_non_negative_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+def _as_non_bool_non_negative_int(val: Any) -> Optional[int]:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
+    return None
 
 
 def _extract_report_ping_stats(entry: dict) -> Optional[Dict[str, int]]:
     """`daily_stability_report` レコードから必須統計キーを抽出し互換辞書を返す。不足時は None。"""
-    total = entry.get("total_cycles")
-    if not _is_non_bool_non_negative_int(total):
+    total = _as_non_bool_non_negative_int(entry.get("total_cycles"))
+    if total is None:
         return None
     # 標準形式（main.py 出力）: total_cycles, router_false, external_false
-    rf = entry.get("router_false")
-    ef = entry.get("external_false")
-    if _is_non_bool_non_negative_int(rf) and _is_non_bool_non_negative_int(ef):
+    rf = _as_non_bool_non_negative_int(entry.get("router_false"))
+    ef = _as_non_bool_non_negative_int(entry.get("external_false"))
+    if rf is not None and ef is not None:
         return {"total_cycles": total, "router_false": rf, "external_false": ef}
     # 拡張レポート形式: total_cycles, router_ok, router_fail, external_ok, external_fail
-    r_ok = entry.get("router_ok")
-    r_fail = entry.get("router_fail")
-    e_ok = entry.get("external_ok")
-    e_fail = entry.get("external_fail")
-    if (
-        _is_non_bool_non_negative_int(r_ok)
-        and _is_non_bool_non_negative_int(r_fail)
-        and _is_non_bool_non_negative_int(e_ok)
-        and _is_non_bool_non_negative_int(e_fail)
-    ):
+    r_ok = _as_non_bool_non_negative_int(entry.get("router_ok"))
+    r_fail = _as_non_bool_non_negative_int(entry.get("router_fail"))
+    e_ok = _as_non_bool_non_negative_int(entry.get("external_ok"))
+    e_fail = _as_non_bool_non_negative_int(entry.get("external_fail"))
+    if r_ok is not None and r_fail is not None and e_ok is not None and e_fail is not None:
         return {"total_cycles": total, "router_false": r_fail, "external_false": e_fail}
     return None
 

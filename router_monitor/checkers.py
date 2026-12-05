@@ -119,8 +119,8 @@ def ping_with_rtt(host: str, timeout: int = 2, count: int = 1) -> Tuple[bool, Op
         return False, None
     except subprocess.TimeoutExpired:
         return False, None
-    except FileNotFoundError:
-        raise RuntimeError("'ping' command not found on this system")
+    except FileNotFoundError as exc:
+        raise RuntimeError("'ping' command not found on this system") from exc
     except Exception as exc:
         _log.debug("ping_with_rtt failed for %s: %s", host, exc)
         return False, None
