@@ -619,42 +619,26 @@ class DashboardService:
         if store is not None:
             try:
                 available = True
-                for row in store.get_latest_samples():
-                    ptype = row.get("probe_type")
-                    if ptype in latest:
-                        cur = latest[ptype]
-                        if cur is None or (row["ts"], row["id"]) > (cur["ts"], cur["id"]):
-                            latest[ptype] = row
+                latest_by_probe = store.query_latest_by_probe(QUALITY_PROBE_TYPES)
+                for ptype in QUALITY_PROBE_TYPES:
+                    latest[ptype] = latest_by_probe.get(ptype)
 
                 wips = store.get_latest_wan_ips()
                 wan_ip = {"v4": wips.get(4), "v6": wips.get(6)}
                 open_incidents = store.get_open_incidents()
 
-                grouped: Dict[Tuple[str, int], List[Tuple[int, Optional[float], Optional[float]]]] = {}
-                for ts_v, ptype, ok_v, lat_v, loss_v in store.connection.execute(
-                    "SELECT ts, probe_type, ok, latency_ms, loss_pct FROM probe_samples "
-                    "WHERE ts >= ? AND ts < ?",
-                    (start_ts, slot_end),
-                ):
-                    if ptype not in latest:
-                        continue
-                    idx = int((ts_v - start_ts) // slot_sec)
-                    if 0 <= idx < 48:
-                        grouped.setdefault((ptype, idx), []).append((ok_v, lat_v, loss_v))
-
+                slot_aggs = store.query_status_bar_slots(start_ts, slot_end, slot_sec)
                 loss_warn = float(self.config.quality_monitor.thresholds.packet_loss_warn_pct)
                 for ptype in QUALITY_PROBE_TYPES:
                     warn_ms = self._probe_warn_ms(ptype)
                     for idx in range(48):
-                        rows = grouped.get((ptype, idx))
-                        if not rows:
+                        agg = slot_aggs.get((ptype, idx))
+                        if not agg:
                             continue
-                        n = len(rows)
-                        ok_cnt = sum(1 for r in rows if r[0])
-                        lats = [r[1] for r in rows if r[1] is not None]
-                        losses = [r[2] for r in rows if r[2] is not None]
-                        avg_lat = round(sum(lats) / len(lats), 2) if lats else None
-                        avg_loss = round(sum(losses) / len(losses), 2) if losses else None
+                        n = agg["samples"]
+                        ok_cnt = agg["ok_count"]
+                        avg_lat = round(agg["avg_latency_ms"], 2) if agg["avg_latency_ms"] is not None else None
+                        avg_loss = round(agg["avg_loss_pct"], 2) if agg["avg_loss_pct"] is not None else None
                         if ok_cnt == 0 or (ok_cnt / n) < 0.5:
                             status = "down"
                         elif (
@@ -751,19 +735,11 @@ class DashboardService:
                             }
                         )
                 if not points:
-                    raw_rows = store.get_timeseries(probe, since_ts, until_ts=now_ts, use_rollups=False)
-                    points = [
-                        {
-                            "ts": r["ts"],
-                            "ts_iso": r["ts_iso"],
-                            "latency_ms": r["latency_ms"],
-                            "loss_pct": r["loss_pct"],
-                            "jitter_ms": r["jitter_ms"],
-                            "ok": bool(r["ok"]),
-                        }
-                        for r in raw_rows
-                    ]
-                points = self._downsample_points(points, MAX_TIMESERIES_POINTS)
+                    points = store.query_probe_samples_bucketed(
+                        probe, since_ts, now_ts, max_points=MAX_TIMESERIES_POINTS
+                    )
+                else:
+                    points = self._downsample_points(points, MAX_TIMESERIES_POINTS)
 
                 rb_rows = store.connection.execute(
                     "SELECT ts, ts_iso, reason FROM reboots WHERE ts >= ? AND ts <= ? ORDER BY ts",

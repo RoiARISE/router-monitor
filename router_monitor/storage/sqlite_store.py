@@ -412,6 +412,116 @@ class SqliteStore:
             "(SELECT MAX(id) FROM probe_samples GROUP BY probe_type, target) "
             "ORDER BY probe_type, target")
 
+    def query_latest_by_probe(self, probe_types: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+        """Most recent sample per probe_type using the (probe_type, ts) index."""
+        out: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            for ptype in probe_types:
+                row = self._conn.execute(
+                    "SELECT * FROM probe_samples WHERE probe_type=? "
+                    "ORDER BY ts DESC, id DESC LIMIT 1",
+                    (ptype,),
+                ).fetchone()
+                if row is not None:
+                    out[ptype] = dict(row)
+        return out
+
+    def query_status_bar_slots(
+        self,
+        start_ts: float,
+        end_ts: float,
+        slot_seconds: int = 1800,
+    ) -> Dict[Tuple[str, int], Dict[str, Any]]:
+        """Aggregate 24h status bar slots in SQL using the (ts) index."""
+        out: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT probe_type, "
+                "CAST((ts - ?) / ? AS INTEGER) AS slot_idx, "
+                "COUNT(*) AS samples, "
+                "SUM(CASE WHEN ok != 0 THEN 1 ELSE 0 END) AS ok_count, "
+                "AVG(latency_ms) AS avg_latency_ms, "
+                "AVG(loss_pct) AS avg_loss_pct "
+                "FROM probe_samples WHERE ts >= ? AND ts < ? "
+                "GROUP BY probe_type, slot_idx",
+                (start_ts, slot_seconds, start_ts, end_ts),
+            )
+            for ptype, slot_idx, samples, ok_cnt, avg_lat, avg_loss in cur:
+                out[(ptype, int(slot_idx))] = {
+                    "samples": int(samples),
+                    "ok_count": int(ok_cnt or 0),
+                    "avg_latency_ms": float(avg_lat) if avg_lat is not None else None,
+                    "avg_loss_pct": float(avg_loss) if avg_loss is not None else None,
+                }
+        return out
+
+    def query_probe_samples_bucketed(
+        self,
+        probe_type: str,
+        start_ts: float,
+        end_ts: float,
+        max_points: int = 300,
+    ) -> List[Dict[str, Any]]:
+        """Return raw or SQL-bucketed timeseries points using the (probe_type, ts) index."""
+        with self._lock:
+            r_min = self._conn.execute(
+                "SELECT ts FROM probe_samples WHERE probe_type=? AND ts>=? AND ts<=? "
+                "ORDER BY ts ASC LIMIT 1",
+                (probe_type, start_ts, end_ts),
+            ).fetchone()
+            if r_min is None:
+                return []
+            r_max = self._conn.execute(
+                "SELECT ts FROM probe_samples WHERE probe_type=? AND ts>=? AND ts<=? "
+                "ORDER BY ts DESC LIMIT 1",
+                (probe_type, start_ts, end_ts),
+            ).fetchone()
+            min_ts = float(r_min[0])
+            max_ts = float(r_max[0]) if r_max is not None else min_ts
+            span = max_ts - min_ts
+            bucket_sec = span / float(max_points) if max_points > 0 else 0.0
+            if bucket_sec <= 30.0:
+                rows = self._conn.execute(
+                    "SELECT ts, ts_iso, latency_ms, loss_pct, jitter_ms, ok "
+                    "FROM probe_samples WHERE probe_type=? AND ts>=? AND ts<=? "
+                    "ORDER BY ts, id",
+                    (probe_type, start_ts, end_ts),
+                ).fetchall()
+                return [
+                    {
+                        "ts": r[0],
+                        "ts_iso": r[1],
+                        "latency_ms": r[2],
+                        "loss_pct": r[3],
+                        "jitter_ms": r[4],
+                        "ok": bool(r[5]),
+                    }
+                    for r in rows
+                ]
+
+            rows = self._conn.execute(
+                "SELECT AVG(ts), AVG(latency_ms), AVG(loss_pct), AVG(jitter_ms), "
+                "MIN(CASE WHEN ok != 0 THEN 1 ELSE 0 END) "
+                "FROM probe_samples WHERE probe_type=? AND ts>=? AND ts<=? "
+                "GROUP BY MIN(?, CAST((ts - ?) / ? AS INTEGER)) "
+                "ORDER BY 1",
+                (probe_type, start_ts, end_ts, max_points - 1, min_ts, bucket_sec),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for avg_ts, avg_lat, avg_loss, avg_jit, all_ok in rows:
+                t_val = float(avg_ts)
+                out.append(
+                    {
+                        "ts": t_val,
+                        "ts_iso": iso_from_ts(t_val),
+                        "latency_ms": round(float(avg_lat), 3) if avg_lat is not None else None,
+                        "loss_pct": round(float(avg_loss), 2) if avg_loss is not None else None,
+                        "jitter_ms": round(float(avg_jit), 3) if avg_jit is not None else None,
+                        "ok": bool(all_ok),
+                    }
+                )
+            return out
+
     def get_timeseries(self, probe_type: str, since_ts: float, until_ts: Optional[float] = None,
                        use_rollups: bool = False) -> List[Dict[str, Any]]:
         until = float("inf") if until_ts is None else until_ts

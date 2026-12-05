@@ -1045,14 +1045,20 @@ def test_quality_endpoints_populated_etag_and_validation(tmp_path, monkeypatch):
         )
         assert st304 == 304 and body304 == b""
 
-        # 2. /api/quality/timeseries across ranges
+        # 2. /api/quality/timeseries across ranges + ETag 304
         for rng in ("1h", "24h", "7d", "30d"):
-            st_ts, _, b_ts = _http_get(port, f"/api/quality/timeseries?probe=icmp_v4&range={rng}")
+            st_ts, hdrs_ts, b_ts = _http_get(port, f"/api/quality/timeseries?probe=icmp_v4&range={rng}")
             assert st_ts == 200
             ts_data = json.loads(b_ts.decode("utf-8"))
             assert ts_data["probe"] == "icmp_v4" and ts_data["range"] == rng
             assert len(ts_data["points"]) >= 1
             assert len(ts_data["reboots"]) == 1
+            st_ts_304, _, b_ts_304 = _http_get(
+                port,
+                f"/api/quality/timeseries?probe=icmp_v4&range={rng}",
+                headers={"If-None-Match": hdrs_ts["ETag"]},
+            )
+            assert st_ts_304 == 304 and b_ts_304 == b""
 
         # 3. /api/incidents and /api/wan-ip
         st_inc, _, b_inc = _http_get(port, "/api/incidents?limit=10")
@@ -1094,6 +1100,8 @@ def test_quality_endpoints_populated_etag_and_validation(tmp_path, monkeypatch):
                 st_ro, _, b_ro = _http_get(port_ro, "/api/quality/overview")
                 assert st_ro == 200
                 assert json.loads(b_ro.decode("utf-8"))["available"] is True
+                st_ro_ts, _, _ = _http_get(port_ro, "/api/quality/timeseries?probe=icmp_v4&range=24h")
+                assert st_ro_ts == 200
             finally:
                 _stop_server(srv_ro, th_ro)
         finally:
@@ -1136,20 +1144,20 @@ def test_quality_timeseries_downsamples_large_datasets(tmp_path):
         store.insert_probe_samples(
             [
                 {
-                    "ts": now_ts - 3500 + i * 5,
+                    "ts": now_ts - 86000 + i * 60,
                     "probe_type": "icmp_v4",
                     "target": "1.1.1.1",
                     "ok": 1,
                     "latency_ms": 10.0 + (i % 5),
                     "loss_pct": 0.0,
                 }
-                for i in range(600)
+                for i in range(1000)
             ]
         )
     cfg = make_config(tmp_path)
     cfg.storage.enabled = True
     cfg.storage.sqlite_path = str(db_path)
     svc = DashboardService(cfg)
-    resp = svc.get_quality_timeseries("icmp_v4", "1h", now=now_dt)
-    assert len(resp.data["points"]) <= 300
+    resp = svc.get_quality_timeseries("icmp_v4", "24h", now=now_dt)
+    assert 1 < len(resp.data["points"]) <= 300
 

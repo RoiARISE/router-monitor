@@ -259,3 +259,26 @@ def test_read_only_path_with_special_chars(tmp_path):
         s.insert_probe_samples([S(BASE)])
     with SqliteStore(d / "m.db", read_only=True) as r:
         assert len(r.get_latest_samples()) == 1
+
+
+def test_sql_aggregation_query_helpers(store):
+    store.insert_probe_samples(
+        [S(BASE + 10, lat=10.0), S(BASE + 40, lat=20.0), S(BASE + 10, ptype="dns_ext", target="1.1.1.1", lat=30.0)]
+    )
+    latest = store.query_latest_by_probe(["icmp_v4", "dns_ext", "http"])
+    assert set(latest.keys()) == {"icmp_v4", "dns_ext"}
+    assert latest["icmp_v4"]["latency_ms"] == 20.0
+
+    slots = store.query_status_bar_slots(BASE, BASE + 3600, 1800)
+    assert slots[("icmp_v4", 0)]["samples"] == 2
+    assert slots[("icmp_v4", 0)]["ok_count"] == 2
+    assert slots[("icmp_v4", 0)]["avg_latency_ms"] == pytest.approx(15.0)
+
+    # Empty window
+    assert store.query_probe_samples_bucketed("icmp_v4", BASE + 7200, BASE + 10800) == []
+
+    # Large span (> 30s/bucket) -> SQL bucketing <= max_points
+    store.insert_probe_samples([S(BASE + 3600 + i * 60, lat=float(i % 10)) for i in range(600)])
+    pts = store.query_probe_samples_bucketed("icmp_v4", BASE + 3600, BASE + 3600 + 600 * 60, max_points=50)
+    assert 1 < len(pts) <= 50
+    assert {"ts", "ts_iso", "latency_ms", "loss_pct", "jitter_ms", "ok"} <= set(pts[0].keys())
