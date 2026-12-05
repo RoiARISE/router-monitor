@@ -447,3 +447,118 @@ def test_chart_axis_hover_and_mobile_card_attributes() -> None:
     """
     proc = _run_node(script)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_load_quality_charts_etag_304_skip_redraw_and_abort() -> None:
+    script = f"""
+    const assert = require('assert');
+    const app = require({json.dumps(str(APP_JS_PATH))});
+    app.resetTestState();
+
+    function makeEl(tag) {{
+      const handlers = {{}};
+      return {{
+        tagName: tag,
+        children: [],
+        attributes: {{}},
+        className: '',
+        _text: '',
+        _handlers: handlers,
+        set textContent(v) {{ this._text = String(v); }},
+        get textContent() {{ return this._text; }},
+        get firstChild() {{ return this.children[0] || null; }},
+        removeChild(c) {{ this.children = this.children.filter(x => x !== c); }},
+        appendChild(c) {{ this.children.push(c); return c; }},
+        setAttribute(k, v) {{ this.attributes[k] = v; }},
+        addEventListener(ev, fn) {{ handlers[ev] = fn; }},
+        getBoundingClientRect() {{ return {{ left: 0, width: 600 }}; }},
+      }};
+    }}
+
+    const chartRtt = makeEl('div');
+    const chartLoss = makeEl('div');
+    const chartDnsHttp = makeEl('div');
+    global.document = {{
+      getElementById: id => ({{
+        'chart-rtt': chartRtt,
+        'chart-loss': chartLoss,
+        'chart-dns-http': chartDnsHttp,
+      }}[id] || null),
+      querySelectorAll: () => [],
+      createElement: tag => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+    }};
+
+    const calls = [];
+    const seenSignals = [];
+    let mode = '200';
+    global.fetch = async (url, opts = {{}}) => {{
+      calls.push({{ url, headers: opts.headers || {{}}, signal: opts.signal }});
+      if (opts.signal) seenSignals.push(opts.signal);
+      const u = new URL(url, 'http://localhost');
+      const probe = u.searchParams.get('probe');
+      const range = u.searchParams.get('range');
+      if (mode === '304') {{
+        return {{ status: 304, ok: false, headers: {{ get: () => null }} }};
+      }}
+      const payload = JSON.stringify({{
+        probe,
+        range,
+        points: [{{ ts: 1700000000, latency_ms: 10.5, loss_pct: 0, jitter_ms: 1.0, ok: true }}],
+        reboots: [],
+      }});
+      return {{
+        status: 200,
+        ok: true,
+        headers: {{ get: h => (h.toLowerCase() === 'etag' ? `"etag-${{probe}}-${{range}}"` : null) }},
+        text: async () => payload,
+      }};
+    }};
+
+    (async () => {{
+      // 1. Initial 24h load -> 200 OK, renders charts
+      const r1 = await app.loadQualityCharts();
+      assert.strictEqual(r1.rendered, true);
+      assert.strictEqual(r1.skippedRedraw, false);
+      assert.strictEqual(calls.length, 6);
+      assert.strictEqual(chartRtt.children.length, 2); // svg + readout
+
+      // Sentinel child to verify 304 does NOT clear/redraw DOM
+      const sentinel = makeEl('span');
+      chartRtt.appendChild(sentinel);
+
+      // 2. Second 24h load -> all 304 Not Modified, skips DOM redraw and sends If-None-Match
+      mode = '304';
+      const r2 = await app.loadQualityCharts();
+      assert.strictEqual(r2.skippedRedraw, true);
+      assert.strictEqual(r2.rendered, false);
+      assert.strictEqual(calls.length, 12);
+      assert.ok(calls.slice(6).every(c => c.headers['If-None-Match'] && c.headers['If-None-Match'].endsWith('-24h"')));
+      assert.ok(chartRtt.children.includes(sentinel));
+
+      // 3. Switch range to 6h (200 OK) -> renders new range
+      mode = '200';
+      app.setChartRange('6h');
+      await new Promise(res => setTimeout(res, 20));
+      assert.ok(!chartRtt.children.includes(sentinel));
+
+      // 4. Switch back to 24h with 304 -> still redraws because lastRenderedChartRange was 6h!
+      chartRtt.appendChild(sentinel);
+      mode = '304';
+      app.setChartRange('24h');
+      await new Promise(res => setTimeout(res, 20));
+      assert.ok(!chartRtt.children.includes(sentinel));
+
+      // 5. Overlapping loadQualityCharts aborts previous controller
+      const pSlow = app.loadQualityCharts();
+      const firstBatchSignal = seenSignals[seenSignals.length - 1];
+      const pFast = app.loadQualityCharts();
+      await Promise.all([pSlow, pFast]);
+      assert.strictEqual(firstBatchSignal.aborted, true);
+    }})().catch(err => {{
+      console.error(err);
+      process.exit(1);
+    }});
+    """
+    proc = _run_node(script)
+    assert proc.returncode == 0, proc.stderr

@@ -137,16 +137,19 @@
   const activeErrors = new Map();
 
   const fetchCache = {
-    summary:         { url: '', etag: '', body: '' },
-    events:          { url: '', etag: '', body: '' },
-    reboots:         { url: '', etag: '', body: '' },
-    qualityOverview: { url: '', etag: '', body: '' },
-    incidents:       { url: '', etag: '', body: '' },
-    wanIp:           { url: '', etag: '', body: '' },
+    summary:         { url: '', etag: '', body: '', data: null },
+    events:          { url: '', etag: '', body: '', data: null },
+    reboots:         { url: '', etag: '', body: '', data: null },
+    qualityOverview: { url: '', etag: '', body: '', data: null },
+    incidents:       { url: '', etag: '', body: '', data: null },
+    wanIp:           { url: '', etag: '', body: '', data: null },
   };
+  const timeseriesCache = new Map();
   const VALID_RANGES = new Set(['1h', '6h', '24h', '7d', '30d']);
   let selectedChartRange = '24h';
+  let lastRenderedChartRange = '';
   let chartsReqSeq = 0;
+  let chartsController = null;
   let lastCardsHtml = '';
   let lastEventsBodyHtml = '';
   let lastRebootsBodyHtml = '';
@@ -390,15 +393,22 @@
     return state;
   }
 
-  async function fetchJsonWithEtag(cacheSlot, url) {
+  async function fetchJsonWithEtag(cacheSlot, url, options = {}) {
     const headers = { Accept: 'application/json' };
     if (cacheSlot.url === url && cacheSlot.etag) {
       headers['If-None-Match'] = cacheSlot.etag;
     }
 
-    const res = await fetch(url, { headers });
+    const fetchOpts = options.signal ? { headers, signal: options.signal } : { headers };
+    const res = await fetch(url, fetchOpts);
     if (res.status === 304) {
-      return { notModified: true, sameBody: true, res, data: null, rawText: cacheSlot.body };
+      return {
+        notModified: true,
+        sameBody: true,
+        res,
+        data: cacheSlot.data !== undefined ? cacheSlot.data : null,
+        rawText: cacheSlot.body,
+      };
     }
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
@@ -419,6 +429,7 @@
     cacheSlot.url = url;
     cacheSlot.etag = etag;
     cacheSlot.body = rawText;
+    cacheSlot.data = data;
 
     return { notModified: false, sameBody, res, data, rawText };
   }
@@ -1369,31 +1380,63 @@
   }
 
   async function loadQualityCharts() {
+    if (chartsController) {
+      try {
+        chartsController.abort();
+      } catch {
+        // ignore abort error
+      }
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    chartsController = controller;
+    const signal = controller ? controller.signal : undefined;
+
+    const range = selectedChartRange;
     const reqId = ++chartsReqSeq;
     const rttEl = document.getElementById('chart-rtt');
     const lossEl = document.getElementById('chart-loss');
     const dnsHttpEl = document.getElementById('chart-dns-http');
-    if (!rttEl && !lossEl && !dnsHttpEl) return;
+    if (!rttEl && !lossEl && !dnsHttpEl) return { skippedRedraw: false, rendered: false };
 
     const probes = ['icmp_router', 'icmp_v4', 'icmp_v6', 'dns_router', 'dns_ext', 'http'];
     const fetched = await Promise.all(
       probes.map(async p => {
+        const cacheKey = `${p}|${range}`;
+        let slot = timeseriesCache.get(cacheKey);
+        if (!slot) {
+          slot = { url: '', etag: '', body: '', data: null };
+          timeseriesCache.set(cacheKey, slot);
+        }
+        const url = `/api/quality/timeseries?probe=${encodeURIComponent(p)}&range=${encodeURIComponent(range)}`;
         try {
-          const resp = await fetch(
-            `/api/quality/timeseries?probe=${encodeURIComponent(p)}&range=${encodeURIComponent(selectedChartRange)}`,
-            { headers: { Accept: 'application/json' } }
-          );
-          if (!resp.ok) return { probe: p, points: [], reboots: [] };
-          const data = await resp.json();
-          return data || { probe: p, points: [], reboots: [] };
-        } catch {
-          return { probe: p, points: [], reboots: [] };
+          const res = await fetchJsonWithEtag(slot, url, { signal });
+          const data = res.data || { probe: p, points: [], reboots: [] };
+          return { probe: p, data, notModified: Boolean(res.notModified) };
+        } catch (err) {
+          if (err && err.name === 'AbortError') {
+            return { probe: p, aborted: true, data: null, notModified: false };
+          }
+          return {
+            probe: p,
+            data: slot.data || { probe: p, points: [], reboots: [] },
+            notModified: false,
+          };
         }
       })
     );
-    if (reqId !== chartsReqSeq) return;
+    if (reqId !== chartsReqSeq || fetched.some(item => item.aborted)) {
+      return { skippedRedraw: false, rendered: false, aborted: true };
+    }
+    if (chartsController === controller) {
+      chartsController = null;
+    }
 
-    const byProbe = Object.fromEntries(fetched.map(d => [d.probe, d]));
+    const allNotModified = fetched.every(item => item.notModified);
+    if (allNotModified && lastRenderedChartRange === range) {
+      return { skippedRedraw: true, rendered: false };
+    }
+
+    const byProbe = Object.fromEntries(fetched.map(item => [item.probe, item.data]));
     const reboots = (byProbe.icmp_v4 && byProbe.icmp_v4.reboots) || (byProbe.icmp_router && byProbe.icmp_router.reboots) || [];
 
     renderSvgChart(
@@ -1423,6 +1466,8 @@
       ],
       { valueKey: 'latency_ms', unit: 'ms', yMin: 0 }
     );
+    lastRenderedChartRange = range;
+    return { skippedRedraw: false, rendered: true };
   }
 
   async function loadIncidents() {
@@ -1678,12 +1723,22 @@
       renderSvgChart,
       renderIncidents,
       renderWanIpHistory,
+      loadQualityCharts,
+      setChartRange,
       setEndpointError,
       getIndicatorState: () => computeErrorAndIndicatorState(),
       setLastMonitorPill: pill => { lastMonitorPill = pill; },
       setLatestMonitorAlive: alive => { latestMonitorAlive = alive; },
       resetTestState: () => {
         activeErrors.clear();
+        timeseriesCache.clear();
+        selectedChartRange = '24h';
+        lastRenderedChartRange = '';
+        chartsReqSeq = 0;
+        if (chartsController) {
+          try { chartsController.abort(); } catch {}
+          chartsController = null;
+        }
         latestMonitorAlive = null;
         lastMonitorPill = { text: '確認中...', cls: 'monitor-pill muted' };
         autoRefreshPaused = false;
