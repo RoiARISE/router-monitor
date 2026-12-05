@@ -3,7 +3,9 @@
 #
 # 目的:
 #   scripts/deploy.sh が検証ゲート通過後に systemd サービスを非対話で再起動
-#   できるようにするため、対象 3 サービスの `systemctl restart` のみを許可します。
+#   できるようにするため、対象サービスの `systemctl restart` のみを許可します。
+#   (`router-monitor-public-push.service` は Cloudflare Workers 公開ステータス配信を
+#    利用する場合の任意サービスです)
 #   (`stop` / `edit` / `daemon-reload` や任意のコマンド実行は許可されません)
 #
 # インストール方法（必ず visudo で構文検証を行ってから保存してください）:
@@ -16,4 +18,4 @@
 #      `visudo` が保存時に自動で構文チェックを行います。
 # =============================================================================
 
-username ALL=(root) NOPASSWD: /usr/bin/systemctl restart router-monitor.service, /usr/bin/systemctl restart router-monitor-dashboard.service, /usr/bin/systemctl restart router-monitor-dashboard-local.service
+username ALL=(root) NOPASSWD: /usr/bin/systemctl restart router-monitor.service, /usr/bin/systemctl restart router-monitor-dashboard.service, /usr/bin/systemctl restart router-monitor-dashboard-local.service, /usr/bin/systemctl restart router-monitor-public-push.service

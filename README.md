@@ -117,6 +117,17 @@ bash setup.sh
 
 #### 1. リポジトリのクローンと依存パッケージのインストール
 
+`uv` を使う場合（`pyproject.toml` + `uv.lock` が依存管理の Single Source of Truth です）：
+
+```bash
+git clone <repository_url>
+cd router-monitor
+
+uv sync
+```
+
+従来の `venv` + `pip` を使う場合：
+
 ```bash
 git clone <repository_url>
 cd router-monitor
@@ -613,15 +624,20 @@ sudo systemctl restart router-monitor-dashboard-local.service router-monitor-das
 - `setup.sh`: セットアップを半自動化するスクリプト（初心者向け）。
 - `check_env.py`: 起動前に設定の問題を検出するチェックツール（`config.diagnose_config()` を利用）。
 - `manual_relay_test.py`: スマートプラグ電源サイクルの実機テストツール（`--dry-run` / 確認プロンプト対応）。
+- `publish_public_status.py`: 公開ステータスページ（Cloudflare Workers）へサニタイズ済みスナップショットを定期／単発 PUT 送信する CLI・常駐プッシャー。
 - `query.py`: CLIログ照会ツール（カラー・`--json`・`--important`・`--event` 対応）。
 - `dashboard.py`: ブラウザで確認できる Web ダッシュボードの HTTP サーバーおよび CLI。
-- `pyproject.toml`: パッケージ定義（`setuptools`・`[project.scripts]`）および `pytest` / `ruff` / `mypy` 設定。
-- `requirements.txt` / `requirements-dev.txt` / `requirements.lock`: 実行用・開発用依存パッケージ定義およびバージョンロックファイル。
-- `config.yaml` / `.env` / `.dashboard.env`: 設定ファイル（`.dashboard.env` は外部ダッシュボード常駐用の環境変数・権限 `600`、テンプレートは `.dashboard.env.example`）。
+- `pyproject.toml` / `uv.lock`: 依存パッケージ定義およびバージョンロックの Single Source of Truth（`setuptools`・`[project.scripts]`・`pytest` / `ruff` / `mypy` 設定含む）。
+- `requirements.txt` / `requirements-dev.txt`: `setup.sh` および `pip` 互換用の実行用・開発用依存パッケージ定義。
+- `config.yaml` / `.env` / `.dashboard.env` / `.public-status.env`: 設定ファイル（`.dashboard.env` は外部ダッシュボード常駐用、`.public-status.env` は公開ステータス配信用。テンプレートは `.dashboard.env.example` / `.public-status.env.example`、権限 `600`）。
+- `scripts/deploy.sh`: テスト・構文チェック・診断ゲート付き安全デプロイスクリプト（`dashboard` / `monitor` / `public-push` / `all`、`--dry-run` 対応）。
 - `scripts/disable_bt_autosuspend.sh`: Bluetooth USB アダプタの自動サスペンド無効化用 udev 設定スクリプト（Linux 向け）。
 - `systemd/router-monitor.service.example`: 監視本体用 systemd サービスファイルのテンプレート。
 - `systemd/router-monitor-dashboard.service.example`: 外部プロキシ専用 Web ダッシュボード（`127.0.0.1:8089`・認証必須）用 systemd テンプレート。
 - `systemd/router-monitor-dashboard-local.service.example`: ローカル直アクセス専用 Web ダッシュボード（`127.0.0.1:8088`・無認証）用 systemd テンプレート。
+- `systemd/router-monitor-public-push.service.example`: 公開ステータス定期プッシャー用 systemd テンプレート（任意）。
+- `systemd/sudoers-router-monitor.example`: `scripts/deploy.sh` 用の最小権限 sudoers テンプレート。
+- `public-status-worker/`: Cloudflare Workers 上の読み取り専用公開ステータスページ（TypeScript / Workers KV / `public/app.js` / Vitest テスト）。
 - `router_monitor/`: アプリケーションのコアロジック。
   - `env.py`: `PROJECT_ROOT` および `.env` ファイル読み込み（下位基盤モジュール）。
   - `types.py`: 共通コールバック・プロトコル型エイリアス定義。
@@ -636,6 +652,7 @@ sudo systemctl restart router-monitor-dashboard-local.service router-monitor-das
   - `logging_utils.py`: JSON Lines ログ出力（`state_events.jsonl` 併記対応）・ローテーション・逆順読み込み。
   - `stats.py`: JSON Lines / SQLite からの日次レポート・安定性評価・品質統計・再起動統計の算出。
   - `dashboard_service.py`: Web ダッシュボードの集計・品質 API・LRU キャッシュ・ETag 生成を担う読み取り専用サービス層。
+  - `public_snapshot.py`: 公開ステータスページ向けのサニタイズ済みスナップショット生成・ホワイトリスト／RFC1918 IP 除外検証モジュール。
   - `state_machines/`: 障害検知や再起動のステートマシン（`router_sm.py`, `upstream_sm.py`）および通知文面プレゼンタ（`presenter.py`）。
   - `relay/`: Home Assistant API 経由のスマートプラグ制御（`Relay` Protocol / `RelayController`）。
   - `notify/`: Discord/Misskey への通知送信・夜間抑制・オフライン保留再送処理。
@@ -643,10 +660,50 @@ sudo systemctl restart router-monitor-dashboard-local.service router-monitor-das
 - `data/`: `monitor.db`（SQLite）および `events.jsonl` / `state_events.jsonl` / `reboots.jsonl` などのログデータが保存されます。
 - `tests/`: ユニットテスト群（共通フィクスチャ・環境変数隔離は `tests/conftest.py` に集約）。
 
-### テスト実行方法
+### 安全デプロイ（`scripts/deploy.sh`）
+
+変更後にテスト・JS 構文チェック・`check_env.py` の検証ゲートを通過した場合のみ systemd サービスを再起動できます（`systemd/sudoers-router-monitor.example` を設定すると非対話で再起動可能です）。
+
+```bash
+# 検証ゲートのみ実行（サービス再起動なし）
+bash scripts/deploy.sh --dry-run dashboard
+bash scripts/deploy.sh --dry-run public-push
+bash scripts/deploy.sh --dry-run all
+
+# 本番再起動（対象: dashboard / monitor / public-push / all、既定: dashboard）
+bash scripts/deploy.sh dashboard
+bash scripts/deploy.sh public-push
+bash scripts/deploy.sh all
+```
+
+`all` 指定時は、`router-monitor-public-push.service` が有効化または稼働中（`enabled` / `active`）の環境でのみ再起動対象に含めます。
+
+### テスト・静的チェック実行方法
+
+`uv` を使う場合（推奨）：
+
+```bash
+uv sync --extra dev
+uv run pytest -v
+uv run ruff check .
+uv run mypy .
+node --check router_monitor/web/app.js
+node --check public-status-worker/public/app.js
+```
+
+`pip` を使う場合：
 
 ```bash
 source .venv/bin/activate
 pip install -r requirements-dev.txt
 python3 -m pytest -v
+```
+
+`public-status-worker/` の型チェック・テスト：
+
+```bash
+cd public-status-worker
+npm ci
+npm run typecheck
+npm test
 ```
