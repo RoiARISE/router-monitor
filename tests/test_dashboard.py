@@ -1161,3 +1161,63 @@ def test_quality_timeseries_downsamples_large_datasets(tmp_path):
     resp = svc.get_quality_timeseries("icmp_v4", "24h", now=now_dt)
     assert 1 < len(resp.data["points"]) <= 300
 
+
+def test_dashboard_static_and_html_auto_reload_and_oserror_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROUTER_MONITOR_DASHBOARD_ALLOW_NO_AUTH", "1")
+    web_dir = tmp_path / "web"
+    web_dir.mkdir()
+    html_p = web_dir / "index.html"
+    css_p = web_dir / "styles.css"
+    js_p = web_dir / "app.js"
+    html_p.write_text("<html><body>v1 __DASHBOARD_META__</body></html>", encoding="utf-8")
+    css_p.write_text("body { color: red; }", encoding="utf-8")
+    js_p.write_text("console.log('v1');", encoding="utf-8")
+
+    monkeypatch.setattr(dashboard, "TEMPLATE_PATH", html_p)
+    monkeypatch.setitem(dashboard.STATIC_ASSETS, "/static/styles.css", (css_p, "text/css; charset=utf-8"))
+    monkeypatch.setitem(dashboard.STATIC_ASSETS, "/static/app.js", (js_p, "application/javascript; charset=utf-8"))
+
+    cfg = make_config(tmp_path)
+    server, port, thread = _start_server(cfg)
+    try:
+        # 1. Initial CSS + 304
+        st1, hdr1, b1 = _http_get(port, "/static/styles.css")
+        assert st1 == 200 and b"color: red" in b1
+        etag1 = hdr1["ETag"]
+        st_304, _, _ = _http_get(port, "/static/styles.css", headers={"If-None-Match": etag1})
+        assert st_304 == 304
+
+        # 2. Update styles.css on disk (different size/mtime) -> old ETag gets 200, new ETag gets 304
+        css_p.write_text("body { color: blue; background: #fff; }", encoding="utf-8")
+        st2, hdr2, b2 = _http_get(port, "/static/styles.css", headers={"If-None-Match": etag1})
+        assert st2 == 200 and b"color: blue" in b2
+        etag2 = hdr2["ETag"]
+        assert etag2 != etag1
+        st2_304, _, _ = _http_get(port, "/static/styles.css", headers={"If-None-Match": etag2})
+        assert st2_304 == 304
+
+        # 3. Update app.js on disk
+        js_p.write_text("console.log('v2-updated');", encoding="utf-8")
+        st_js, _, b_js = _http_get(port, "/static/app.js")
+        assert st_js == 200 and b"v2-updated" in b_js
+
+        # 4. Update index.html on disk
+        st_h1, hdr_h1, b_h1 = _http_get(port, "/")
+        assert st_h1 == 200 and b"v1 " in b_h1
+        html_p.write_text("<html><body>v2-html __DASHBOARD_META__</body></html>", encoding="utf-8")
+        st_h2, hdr_h2, b_h2 = _http_get(port, "/", headers={"If-None-Match": hdr_h1["ETag"]})
+        assert st_h2 == 200 and b"v2-html" in b_h2
+        assert hdr_h2["ETag"] != hdr_h1["ETag"]
+
+        # 5. Transient OSError during reload -> falls back safely to last valid cached copy
+        def _raise_oserror(path):
+            raise OSError("transient atomic rename")
+
+        monkeypatch.setattr(server, "_stat_fingerprint", _raise_oserror)
+        st_fb_css, _, b_fb_css = _http_get(port, "/static/styles.css")
+        assert st_fb_css == 200 and b"color: blue" in b_fb_css
+        st_fb_html, _, b_fb_html = _http_get(port, "/")
+        assert st_fb_html == 200 and b"v2-html" in b_fb_html
+    finally:
+        _stop_server(server, thread)
+

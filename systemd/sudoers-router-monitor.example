@@ -1,0 +1,19 @@
+# =============================================================================
+# router-monitor 用 sudoers 最小権限テンプレート
+#
+# 目的:
+#   scripts/deploy.sh が検証ゲート通過後に systemd サービスを非対話で再起動
+#   できるようにするため、対象 3 サービスの `systemctl restart` のみを許可します。
+#   (`stop` / `edit` / `daemon-reload` や任意のコマンド実行は許可されません)
+#
+# インストール方法（必ず visudo で構文検証を行ってから保存してください）:
+#   1. 下記の `username` を実際の実行ユーザー名に置き換えてコピーし、
+#      `sudo visudo -f /etc/sudoers.d/router-monitor` で編集・保存する:
+#
+#        sudo visudo -f /etc/sudoers.d/router-monitor
+#
+#   2. 構文検証に失敗したまま `/etc/sudoers.d/` へ直接 `cp` しないでください。
+#      `visudo` が保存時に自動で構文チェックを行います。
+# =============================================================================
+
+username ALL=(root) NOPASSWD: /usr/bin/systemctl restart router-monitor.service, /usr/bin/systemctl restart router-monitor-dashboard.service, /usr/bin/systemctl restart router-monitor-dashboard-local.service

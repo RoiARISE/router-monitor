@@ -432,15 +432,66 @@ class DashboardServer(ThreadingHTTPServer):
             self.allowed_hosts = set(allowed_hosts)
             self.allow_private_ip_literals = allow_private_ip_literals
 
+        self._asset_lock = threading.Lock()
+        self._html_fingerprint: Tuple[int, int] = self._stat_fingerprint(TEMPLATE_PATH)
         self.html_bytes = render_html(self.service.get_meta().data).encode("utf-8")
         self.html_etag = compute_etag(self.html_bytes)
 
         self.static_assets: Dict[str, Tuple[bytes, str, str]] = {}
+        self._static_fingerprints: Dict[str, Tuple[int, int]] = {}
         for route, (asset_path, content_type) in STATIC_ASSETS.items():
+            fp = self._stat_fingerprint(asset_path)
             raw_bytes = asset_path.read_bytes()
             self.static_assets[route] = (raw_bytes, content_type, compute_etag(raw_bytes))
+            self._static_fingerprints[route] = fp
 
         super().__init__(server_address, RequestHandlerClass)
+
+    @staticmethod
+    def _stat_fingerprint(path: Path) -> Tuple[int, int]:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+
+    def get_html(self) -> Tuple[bytes, str]:
+        with self._asset_lock:
+            try:
+                fp = self._stat_fingerprint(TEMPLATE_PATH)
+                if fp != self._html_fingerprint:
+                    fresh_bytes = render_html(self.service.get_meta().data).encode("utf-8")
+                    fresh_etag = compute_etag(fresh_bytes)
+                    self.html_bytes = fresh_bytes
+                    self.html_etag = fresh_etag
+                    self._html_fingerprint = fp
+            except OSError as exc:
+                logger.warning(
+                    "Failed to reload HTML template %s; using cached copy: %s",
+                    TEMPLATE_PATH,
+                    exc,
+                )
+            return self.html_bytes, self.html_etag
+
+    def get_static_asset(self, route: str) -> Optional[Tuple[bytes, str, str]]:
+        entry = STATIC_ASSETS.get(route)
+        if entry is None:
+            return None
+        asset_path, content_type = entry
+        with self._asset_lock:
+            cached = self.static_assets.get(route)
+            try:
+                fp = self._stat_fingerprint(asset_path)
+                if cached is None or fp != self._static_fingerprints.get(route):
+                    raw_bytes = asset_path.read_bytes()
+                    fresh = (raw_bytes, content_type, compute_etag(raw_bytes))
+                    self.static_assets[route] = fresh
+                    self._static_fingerprints[route] = fp
+                    return fresh
+            except OSError as exc:
+                logger.warning(
+                    "Failed to reload static asset %s; using cached copy: %s",
+                    asset_path,
+                    exc,
+                )
+            return cached
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -522,15 +573,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/":
+            html_bytes, html_etag = srv.get_html()
             self._send_bytes(
-                srv.html_bytes,
+                html_bytes,
                 content_type="text/html; charset=utf-8",
                 status=200,
                 cache_control="no-cache",
-                etag=srv.html_etag,
+                etag=html_etag,
             )
-        elif path in srv.static_assets:
-            asset_bytes, content_type, etag = srv.static_assets[path]
+        elif path in STATIC_ASSETS:
+            asset = srv.get_static_asset(path)
+            if asset is None:
+                self._send_json({"error": "not found"}, status=404, enable_compression=False)
+                return
+            asset_bytes, content_type, etag = asset
             self._send_bytes(
                 asset_bytes,
                 content_type=content_type,
