@@ -1,6 +1,0 @@
-[console_scripts]
-router-monitor = main:main
-router-monitor-check = check_env:main
-router-monitor-dashboard = dashboard:main
-router-monitor-migrate = router_monitor.storage.migrate_jsonl:main
-router-monitor-query = query:main
