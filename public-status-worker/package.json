@@ -13,7 +13,7 @@
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.0.0",
     "typescript": "^5.7.0",
-    "vitest": "^4.1.0",
+    "vitest": "^5.1.2",
     "wrangler": "^4.0.0"
   }
 }
