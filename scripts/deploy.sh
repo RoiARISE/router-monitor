@@ -3,7 +3,7 @@
 # router-monitor 安全デプロイスクリプト（テスト・診断ゲート付き）
 #
 # 使い方:
-#   bash scripts/deploy.sh [--dry-run] [dashboard|monitor|all]
+#   bash scripts/deploy.sh [--dry-run] [dashboard|monitor|public-push|all]
 #
 # 既定ターゲット: dashboard
 #   --dry-run : 検証ゲートのみ実行し、systemctl restart は実行せず終了する
@@ -28,7 +28,7 @@ err()  { echo -e "  ${C_RED}[ERROR]${C_RESET} $*"; }
 info() { echo -e "  ${C_GRAY}       $*${C_RESET}"; }
 
 usage() {
-    echo "使い方: bash scripts/deploy.sh [--dry-run] [dashboard|monitor|all]"
+    echo "使い方: bash scripts/deploy.sh [--dry-run] [dashboard|monitor|public-push|all]"
 }
 
 DRY_RUN=false
@@ -39,7 +39,7 @@ for arg in "$@"; do
         --dry-run)
             DRY_RUN=true
             ;;
-        dashboard|monitor|all)
+        dashboard|monitor|public-push|all)
             if [ -n "$TARGET" ]; then
                 err "ターゲットが重複指定されています: $arg"
                 usage
@@ -83,12 +83,13 @@ else
 fi
 
 run_node_check() {
+    local rel_path="${1:-router_monitor/web/app.js}"
     if command -v node &>/dev/null; then
-        echo "▶ node --check router_monitor/web/app.js"
-        node --check "$PROJECT_DIR/router_monitor/web/app.js"
-        ok "app.js 構文チェック完了"
+        echo "▶ node --check ${rel_path}"
+        node --check "$PROJECT_DIR/$rel_path"
+        ok "${rel_path} 構文チェック完了"
     else
-        warn "node が見つからないため app.js 構文チェックをスキップします"
+        warn "node が見つからないため ${rel_path} 構文チェックをスキップします"
     fi
 }
 
@@ -115,7 +116,7 @@ info "作業ディレクトリ: $PROJECT_DIR"
 # ---------------------------------------------------------------------------
 case "$TARGET" in
     dashboard)
-        run_node_check
+        run_node_check "router_monitor/web/app.js"
         echo "▶ pytest (dashboard / web / sqlite_store)"
         "$PYTEST_PY" -m pytest -q \
             "$PROJECT_DIR/tests/test_dashboard.py" \
@@ -136,8 +137,18 @@ case "$TARGET" in
             "router-monitor.service"
         )
         ;;
+    public-push)
+        run_node_check "public-status-worker/public/app.js"
+        echo "▶ pytest (public_snapshot)"
+        "$PYTEST_PY" -m pytest -q "$PROJECT_DIR/tests/test_public_snapshot.py"
+        ok "public-push 関連テスト通過"
+        UNITS=(
+            "router-monitor-public-push.service"
+        )
+        ;;
     all)
-        run_node_check
+        run_node_check "router_monitor/web/app.js"
+        run_node_check "public-status-worker/public/app.js"
         echo "▶ pytest (全テストスイート)"
         "$PYTEST_PY" -m pytest -q
         ok "全テスト通過"
@@ -147,6 +158,9 @@ case "$TARGET" in
             "router-monitor-dashboard.service"
             "router-monitor-dashboard-local.service"
         )
+        if systemctl is-active --quiet router-monitor-public-push.service 2>/dev/null || systemctl is-enabled --quiet router-monitor-public-push.service 2>/dev/null; then
+            UNITS+=("router-monitor-public-push.service")
+        fi
         ;;
 esac
 
