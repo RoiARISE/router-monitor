@@ -13,6 +13,8 @@ from router_monitor import env as _env
 from router_monitor.env import (
     PROJECT_ROOT,
     dotenv_values,
+)
+from router_monitor.env import (
     load_env_values as _env_load_env_values,
 )
 

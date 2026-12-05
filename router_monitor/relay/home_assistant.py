@@ -21,7 +21,7 @@ FAILED 状態へ遷移させる（OFF 後の ON 復旧失敗を示す on_recover
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable, cast
 
 import requests
 
@@ -328,7 +328,7 @@ class RelayController:
                     ):
                         on_exc.on_recovery_failed = True
                     else:
-                        setattr(on_exc, "on_recovery_failed", True)
+                        cast(Any, on_exc).on_recovery_failed = True
                     if orig_exc is not None:
                         if isinstance(
                             orig_exc,
@@ -337,7 +337,7 @@ class RelayController:
                             orig_exc.on_recovery_failed = True
                         else:
                             try:
-                                setattr(orig_exc, "on_recovery_failed", True)
+                                cast(Any, orig_exc).on_recovery_failed = True
                             except Exception:
                                 pass
                     if off_succeeded:

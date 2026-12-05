@@ -1,11 +1,11 @@
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
 import requests
 
+from router_monitor.config import NotifyConfig
+from router_monitor.notify import Notifier
 from router_monitor.notify.discord import DiscordNotifier
 from router_monitor.notify.misskey import MisskeyNotifier
-from router_monitor.notify import Notifier
-from router_monitor.config import NotifyConfig
 
 
 def _resp(status_code=200):
@@ -121,6 +121,7 @@ def test_notifier_from_config_builds_both_when_both_enabled():
 
 def test_quiet_hours_detection():
     from datetime import time as dtime
+
     from router_monitor.notify import is_in_quiet_hours
 
     # 23:00 〜 07:00 (日付またぎ)
@@ -639,6 +640,7 @@ def test_permanent_4xx_error_drops_item_without_head_of_line_blocking():
 
 def test_external_injected_session_is_not_closed_on_close():
     from typing import get_type_hints
+
     from router_monitor.logging_utils import noop_event_logger
     from router_monitor.notify import NotificationChannel
 

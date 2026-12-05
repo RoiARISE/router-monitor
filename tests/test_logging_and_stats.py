@@ -48,7 +48,7 @@ def test_log_reboot_writes_separate_file():
         reboot_lines = reboots_path.read_text(encoding="utf-8").strip().splitlines()
         assert len(reboot_lines) == 1
         assert not events_path.exists() or "reboot" not in [
-            json.loads(l)["event"] for l in events_path.read_text().strip().splitlines()
+            json.loads(line)["event"] for line in events_path.read_text().strip().splitlines()
         ]
 
 
@@ -187,6 +187,7 @@ def test_get_daily_ping_stats_ignores_missing_timestamp_and_formats():
 
 def test_read_jsonl_reverse_handles_concurrent_file_deletion(tmp_path):
     from unittest.mock import patch
+
     from router_monitor.logging_utils import _iter_single_jsonl_reverse
 
     p = tmp_path / "events.jsonl.1"
@@ -199,8 +200,9 @@ def test_read_jsonl_reverse_handles_concurrent_file_deletion(tmp_path):
 def test_jsonl_logger_sets_0600_permissions_on_create_and_existing_files(tmp_path):
     import os
     import stat
-    import pytest
     from unittest.mock import patch
+
+    import pytest
 
     if os.name != "posix":
         pytest.skip("POSIX permission test")
@@ -469,6 +471,7 @@ def test_state_events_dual_write_and_loader_fallback(tmp_path):
 def test_get_daily_ping_stats_skips_out_of_range_rotated_files(tmp_path):
     from datetime import timedelta, timezone
     from unittest.mock import patch
+
     from router_monitor import stats as stats_mod
 
     jst = timezone(timedelta(hours=9))

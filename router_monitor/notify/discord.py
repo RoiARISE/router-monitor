@@ -6,11 +6,11 @@ Discord の Incoming Webhook を使ったテキスト通知。
 誤認されてはならないため。
 """
 
-from collections.abc import Mapping
-from email.utils import parsedate_to_datetime
 import math
 import re
 import time
+from collections.abc import Mapping
+from email.utils import parsedate_to_datetime
 from typing import Any, Optional
 from urllib.parse import urlsplit
 

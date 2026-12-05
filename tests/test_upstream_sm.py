@@ -1,4 +1,4 @@
-from router_monitor.state_machines.upstream_sm import UpstreamStateMachine, UpstreamState
+from router_monitor.state_machines.upstream_sm import UpstreamState, UpstreamStateMachine
 
 
 def test_stays_normal_when_everything_ok():

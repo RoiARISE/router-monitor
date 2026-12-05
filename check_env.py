@@ -191,6 +191,7 @@ class EnvChecker:
         """Home Assistant への実際の HTTP 疎通・認証・エンティティ存在を確認する（--check-ha 指定時）。"""
         try:
             import requests
+
             from router_monitor.relay.home_assistant import (
                 HomeAssistantAuthError,
                 HomeAssistantUnreachable,

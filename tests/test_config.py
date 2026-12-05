@@ -6,7 +6,6 @@ import pytest
 
 from router_monitor.config import load_config
 
-
 ENV_KEYS = ["HA_TOKEN", "DISCORD_WEBHOOK_URL", "MISSKEY_API_TOKEN", "MISSKEY_INSTANCE_URL"]
 
 
@@ -686,6 +685,7 @@ def test_diagnose_config_warns_on_non_loopback_plaintext_http_urls(tmp_path):
 
 def test_diagnose_config_checks_log_directory_writability(tmp_path):
     from unittest.mock import patch
+
     from router_monitor.config import diagnose_config
 
     log_dir = tmp_path / "data"

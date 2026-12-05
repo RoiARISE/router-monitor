@@ -18,7 +18,8 @@ from urllib.parse import urlparse
 
 import yaml
 
-from router_monitor.env import PROJECT_ROOT, load_env_values as _load_env_values
+from router_monitor.env import PROJECT_ROOT
+from router_monitor.env import load_env_values as _load_env_values
 
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
@@ -337,8 +338,8 @@ def _resolve_config_and_env_paths(
 ) -> Tuple[Path, Path, str, str]:
     config_explicit = config_path is not None
     env_explicit = env_path is not None
-    cfg_arg = _DEFAULT_CONFIG_PATH if not config_explicit else config_path
-    env_arg = _DEFAULT_ENV_PATH if not env_explicit else env_path
+    cfg_arg = config_path if config_path is not None else _DEFAULT_CONFIG_PATH
+    env_arg = env_path if env_path is not None else _DEFAULT_ENV_PATH
 
     resolved_config = _resolve_path(
         cfg_arg,
@@ -747,7 +748,7 @@ def _validate(config: Config, *, require_secrets: bool = True) -> None:
         rb_resolved = Path(config.logging.reboots_path).resolve()
         if ev_resolved == rb_resolved:
             problems.append("logging.events_path と logging.reboots_path に同じパスは指定できません")
-        if se_valid:
+        if se_valid and config.logging.state_events_path is not None:
             se_resolved = Path(config.logging.state_events_path).resolve()
             if se_resolved == ev_resolved:
                 problems.append("logging.state_events_path と logging.events_path に同じパスは指定できません")
@@ -1254,9 +1255,12 @@ def diagnose_config(
     # 6. ログ出力先（events_path / state_events_path / reboots_path）の親ディレクトリ存在・書込権限確認
     log_targets = [
         ("logging.events_path", Path(cfg.logging.events_path)),
-        ("logging.state_events_path", Path(cfg.logging.state_events_path)),
         ("logging.reboots_path", Path(cfg.logging.reboots_path)),
     ]
+    if cfg.logging.state_events_path is not None:
+        log_targets.insert(
+            1, ("logging.state_events_path", Path(cfg.logging.state_events_path))
+        )
     checked_dirs: set[Path] = set()
     for label, target in log_targets:
         if target.is_dir():

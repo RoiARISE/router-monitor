@@ -176,7 +176,8 @@ def test_run_cycle_skips_nm_when_online_and_calls_when_offline():
 
 
 def test_maybe_send_daily_report_handles_error_without_raising():
-    from datetime import date, time as dtime
+    from datetime import date
+    from datetime import time as dtime
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg = make_config(Path(tmp))
@@ -197,12 +198,13 @@ def test_maybe_send_daily_report_handles_error_without_raising():
                 cfg, jlog, notifier, d1, d2, now_time=dtime(8, 0)
             )
         assert new_date == d2
-        entries = [json.loads(l) for l in Path(cfg.logging.events_path).read_text(encoding="utf-8").splitlines()]
+        entries = [json.loads(line) for line in Path(cfg.logging.events_path).read_text(encoding="utf-8").splitlines()]
         assert any(e["event"] == "daily_report_error" for e in entries)
 
 
 def test_check_missed_daily_report_on_startup():
-    from datetime import date, time as dtime
+    from datetime import date
+    from datetime import time as dtime
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg = make_config(Path(tmp))
@@ -406,6 +408,7 @@ def test_main_marks_relay_stuck_off_when_startup_ensure_on_fails():
 def test_restore_reboot_lock_on_startup_from_reboots_jsonl():
     """H-4: reboots.jsonl の直近再起動から経過秒数を復元し、reboot_lock_seconds を引き継ぐこと。"""
     from datetime import datetime, timedelta
+
     from router_monitor.state_machines.router_sm import RouterStateMachine
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -505,7 +508,8 @@ def test_maybe_send_daily_report_ignores_ntp_clock_rewind():
 def test_daily_report_delivery_failure_retried_on_startup():
     """M-3: notifier.send() が False を返した場合は delivered=False で記録され、
     再起動時の _check_missed_daily_report_on_startup で補完再送されること。"""
-    from datetime import date, time as dtime
+    from datetime import date
+    from datetime import time as dtime
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg = make_config(Path(tmp))
@@ -531,7 +535,7 @@ def test_daily_report_delivery_failure_retried_on_startup():
             cfg, jlog, notifier_fail, yesterday, today, now_time=dtime(8, 0)
         )
         assert notifier_fail.send.call_count == 1
-        entries = [json.loads(l) for l in events_path.read_text(encoding="utf-8").splitlines()]
+        entries = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
         report_entries = [e for e in entries if e["event"] == "daily_stability_report"]
         assert len(report_entries) == 1
         assert report_entries[0]["delivered"] is False
@@ -554,7 +558,8 @@ def test_daily_report_delivery_failure_retried_on_startup():
 def test_check_missed_daily_report_handles_ntp_out_of_order_and_utc_tz():
     """M-3: UTC タイムスタンプのローカル TZ 正規化と、単発の過去日付行（NTP 同期前 1970 年等）で
     即 break しない連続過去日付ガードが機能すること。"""
-    from datetime import date, datetime, time as dtime, timezone
+    from datetime import date, datetime, timezone
+    from datetime import time as dtime
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg = make_config(Path(tmp))
@@ -586,7 +591,8 @@ def test_check_missed_daily_report_handles_ntp_out_of_order_and_utc_tz():
 
 def test_daily_report_error_and_cycle_error_include_error_details():
     """M-14: daily_report_error および cycle_error ログに error_type と error が記録されること。"""
-    from datetime import date, time as dtime
+    from datetime import date
+    from datetime import time as dtime
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg = make_config(Path(tmp))
@@ -674,7 +680,8 @@ def test_syslog_mirror_filters_ping_cycle_and_uses_appropriate_levels(caplog):
 
 def test_maybe_send_daily_report_waits_for_daily_report_time():
     """H-15: 日付が変わっても daily_report_time (既定 08:00) に達するまでは送信しないこと。"""
-    from datetime import date, time as dtime
+    from datetime import date
+    from datetime import time as dtime
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg = make_config(Path(tmp))
@@ -705,7 +712,8 @@ def test_maybe_send_daily_report_waits_for_daily_report_time():
 def test_check_missed_daily_report_single_pass_and_respects_daily_report_time():
     """H-15 / L-7: 起動時補完は 1 パス走査で集計して get_daily_ping_stats を再呼出せず、
     かつ daily_report_time より前に起動した場合は保留し yesterday_date を返すこと。"""
-    from datetime import date, time as dtime
+    from datetime import date
+    from datetime import time as dtime
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg = make_config(Path(tmp))
@@ -1016,6 +1024,7 @@ def test_persisted_state_atomic_save_0600_and_restore_on_startup():
     """H-4: .router_state.json へ 0600 権限で原子的保存し、再起動後の main() 起動時に
     retry_count / _session_start_time / relay_stuck_off / last_reboot_time を復元すること。"""
     import time as time_mod
+
     from router_monitor.state_machines.router_sm import RouterStateMachine
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -1069,7 +1078,8 @@ def test_persisted_state_atomic_save_0600_and_restore_on_startup():
 def test_daily_stability_report_logs_full_stats_fields_for_o1_lookup():
     """H-14 連携: daily_stability_report に report_date と全統計キーが記録され、
     state_events.jsonl からも参照できること。"""
-    from datetime import date, time as dtime
+    from datetime import date
+    from datetime import time as dtime
 
     with tempfile.TemporaryDirectory() as tmp:
         cfg = make_config(Path(tmp))
@@ -1499,7 +1509,9 @@ def test_run_cycle_suppresses_quality_alerts_during_outage():
 
 
 def test_maybe_send_daily_report_includes_quality_stats_when_db_present():
-    from datetime import date, datetime, time as dtime, timedelta, timezone
+    from datetime import date, datetime, timedelta, timezone
+    from datetime import time as dtime
+
     from router_monitor.config import StorageConfig
     from router_monitor.storage import SqliteStore
 
