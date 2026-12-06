@@ -407,8 +407,8 @@ router --reboots
 ```bash
 cd ~/router_reboot_system/router-monitor
 .venv/bin/python3 dashboard.py                 # http://localhost:8088 で起動 (ローカル限定・無認証)
-DASHBOARD_AUTH_TOKEN=your-secret .venv/bin/python3 dashboard.py --host 0.0.0.0  # 同一LAN内の別端末から開く場合（認証必須）
-DASHBOARD_BASIC_AUTH=admin:password .venv/bin/python3 dashboard.py --host 0.0.0.0  # Basic 認証で公開する場合
+DASHBOARD_AUTH_TOKEN="$(openssl rand -hex 24)" .venv/bin/python3 dashboard.py --host 0.0.0.0  # 同一LAN内の別端末から開く場合（認証必須）
+DASHBOARD_BASIC_AUTH="admin:$(openssl rand -base64 24)" .venv/bin/python3 dashboard.py --host 0.0.0.0  # Basic 認証で公開する場合
 .venv/bin/python3 dashboard.py --port 9000     # ポートを変更する場合
 ```
 
@@ -449,10 +449,11 @@ chmod 600 .dashboard.env
 nano .dashboard.env
 ```
 
-`DASHBOARD_ALLOWED_HOSTS`（カンマ区切りで複数指定可）と `DASHBOARD_BASIC_AUTH`（`user:pass` 形式、強力なランダムパスワード推奨）を設定します。
+`DASHBOARD_ALLOWED_HOSTS`（カンマ区切りで複数指定可）と `DASHBOARD_BASIC_AUTH`（`user:pass` 形式、強力なランダムパスワード推奨）を設定します。なおテンプレートのダミーパスワード（`change-me-...` 等）のままでは起動時にエラーで拒否されます。
 ```ini
-DASHBOARD_ALLOWED_HOSTS=your-host.your-tailnet.ts.net,router.example.com
-DASHBOARD_BASIC_AUTH=admin:change-me-to-a-long-random-password
+DASHBOARD_ALLOWED_HOSTS=my-host.tail1234.ts.net,router.example.com
+# 例: openssl rand -base64 24 で生成したランダムパスワードへ置き換えてください
+DASHBOARD_BASIC_AUTH=admin:<openssl rand -base64 24 の出力>
 ```
 
 ##### 2. systemd サービスの登録・起動
@@ -659,6 +660,12 @@ sudo systemctl restart router-monitor-dashboard-local.service router-monitor-das
   - `web/`: Web ダッシュボードの静的アセット（`index.html`, `styles.css`, `app.js`）。
 - `data/`: `monitor.db`（SQLite）および `events.jsonl` / `state_events.jsonl` / `reboots.jsonl` などのログデータが保存されます。
 - `tests/`: ユニットテスト群（共通フィクスチャ・環境変数隔離は `tests/conftest.py` に集約）。
+
+### 運用上の設計仕様・既知の制約
+
+- **通知保留キューの保持範囲**: 夜間抑制中や外部回線断時に一時保留される通知（`Notifier` 内の保留キュー）はプロセス内メモリのみで保持されます。監視プロセスの再起動・クラッシュ時には保留中の未送信通知は破棄されます。
+- **品質スケジューラの実行タイミング**: DNS / HTTP / WAN IP プローブは監視サイクル内で同期実行されます。ICMP 監視周期の厳密な固定間隔よりシンプルさと安定性を優先しているため、外部プローブがタイムアウトまで遅延したサイクルではその分だけ監視間隔が伸びることがあります。
+- **SQLite 読み取り専用アクセスとクラッシュ復旧**: ダッシュボードおよび公開ステータスプッシャーは `ProtectSystem=strict` と整合させるため SQLite を `?mode=ro`（`journal_mode=DELETE`）で開きます。監視本体が異常終了してホットジャーナルが残った直後は、`Restart=always`（既定 10 秒）で監視本体が再起動してジャーナルを回収するまでの短時間、ダッシュボードの DB 参照 API が一時的に `503` または品質データ未取得になる場合があります。
 
 ### 安全デプロイ（`scripts/deploy.sh`）
 

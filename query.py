@@ -380,7 +380,7 @@ def cmd_events(
         f"{gray('─' * 20, use_color=uc)}"
     )
 
-    for e, safe_name in zip(events, sanitized_names):
+    for e, safe_name in zip(events, sanitized_names, strict=True):
         ts = _safe_timestamp(e.get("timestamp"))
         kv = "  ".join(
             f"{gray(sanitize_terminal_text(k), use_color=uc)}={_fmt_event_val(str(k), v)}"

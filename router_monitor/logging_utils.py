@@ -70,6 +70,7 @@ class JsonlLogger:
         self._thread_lock = threading.RLock()
         self._held_lock_depths: Dict[Path, int] = {}
         self._tracked_sizes: Dict[Path, int] = {}
+        self._verified_non_dir_paths: set[Path] = set()
         # ログファイルの親ディレクトリが存在しない場合は自動作成する
         targets = [self.events_path, self.reboots_path]
         if self.state_events_path is not None:
@@ -87,13 +88,15 @@ class JsonlLogger:
             if fcntl is None or os.name != "posix":
                 yield
                 return
-            try:
-                if path.is_dir():
+            if path not in self._verified_non_dir_paths:
+                try:
+                    if os.path.isdir(path):
+                        yield
+                        return
+                except OSError:
                     yield
                     return
-            except OSError:
-                yield
-                return
+                self._verified_non_dir_paths.add(path)
 
             lock_path = path.parent / f".{path.name}.lock"
             depth = self._held_lock_depths.get(lock_path, 0)
