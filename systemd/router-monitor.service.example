@@ -18,7 +18,7 @@ Environment=PYTHONUNBUFFERED=1
 Restart=always
 RestartSec=10
 # 実行中の電源サイクルが完了してから安全に停止するための猶予時間（最悪ケース以上）
-TimeoutStopSec=360
+TimeoutStopSec=600
 
 User=your_user
 Group=your_user

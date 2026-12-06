@@ -286,3 +286,35 @@ quality_monitor:
     assert "DNS 品質監視: 有効" in out
     assert "HTTP 品質監視: 有効" in out
     assert "WAN IP 監視: 有効" in out
+
+
+def test_check_env_detects_dashboard_env_placeholders_and_permissions(tmp_path):
+    cfg_p, env_p = _prepare(tmp_path)
+    dash_env = tmp_path / ".dashboard.env"
+    dash_env.write_text(
+        "DASHBOARD_ALLOWED_HOSTS=your-host.your-tailnet.ts.net\n"
+        "DASHBOARD_BASIC_AUTH=admin:change-me-to-a-long-random-password\n",
+        encoding="utf-8",
+    )
+    if os.name == "posix":
+        os.chmod(dash_env, 0o644)
+
+    checker = EnvChecker()
+    code = checker.run(cfg_p, env_p)
+    assert code == 2
+    err_msgs = [r.msg for r in checker.results if r.level == "error"]
+    warn_msgs = [r.msg for r in checker.results if r.level == "warn"]
+    assert any("DASHBOARD_BASIC_AUTH" in m and "テンプレート" in m for m in err_msgs)
+    assert any("DASHBOARD_ALLOWED_HOSTS" in m for m in warn_msgs)
+    if os.name == "posix":
+        assert any(".dashboard.env" in m and "パーミッション" in m for m in warn_msgs)
+
+
+def test_check_env_warns_when_power_cycle_worst_case_exceeds_timeout_stop(tmp_path):
+    slow_yaml = VALID_YAML.replace("request_timeout_seconds: 10", "request_timeout_seconds: 60")
+    cfg_p, env_p = _prepare(tmp_path, yaml_text=slow_yaml)
+    checker = EnvChecker()
+    code = checker.run(cfg_p, env_p)
+    assert code == 1
+    assert any("TimeoutStopSec" in r.msg for r in checker.results if r.level == "warn")
+

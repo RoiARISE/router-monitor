@@ -18,11 +18,16 @@ python3 main.py を実行する前に設定ファイル・環境・外部コマ�
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
+import stat
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Optional, Sequence
+
+from dotenv import dotenv_values
 
 from router_monitor.cli_utils import (
     add_config_args,
@@ -36,6 +41,48 @@ from router_monitor.cli_utils import (
 from router_monitor.config import Config, ConfigDiagnostic, diagnose_config
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
+_DEFAULT_SYSTEMD_TIMEOUT_STOP_SEC = 600
+_DASHBOARD_PLACEHOLDER_PASSWORDS = frozenset(
+    {
+        "change-me-to-a-long-random-password",
+        "change-me",
+        "changeme",
+        "your-password",
+        "your_password",
+        "password",
+    }
+)
+_DASHBOARD_PLACEHOLDER_TOKENS = frozenset(
+    {
+        "your-secret",
+        "your-secret-token",
+        "change-me",
+        "changeme",
+        "change-me-to-a-long-random-token",
+    }
+)
+_DASHBOARD_PLACEHOLDER_HOSTS = frozenset(
+    {
+        "your-host.your-tailnet.ts.net",
+    }
+)
+
+
+def estimate_power_cycle_worst_case_seconds(cfg: Config) -> int:
+    """HA タイムアウト・リトライ設定から電源サイクル 1 回の最悪所要時間（秒）を見積もる。"""
+    req_timeout = int(cfg.home_assistant.request_timeout_seconds)
+    retries = max(1, int(cfg.home_assistant.retries))
+    retry_interval = max(0, int(cfg.home_assistant.retry_interval_seconds))
+    off_duration = max(0, int(cfg.power_cycle.off_duration_seconds))
+
+    # _set_state 1 回あたりの最悪時間: (POST + 2秒待機 + GET検証) * retries + リトライ間隔
+    per_attempt = req_timeout + 2 + req_timeout
+    set_state_worst = retries * per_attempt + max(0, retries - 1) * retry_interval
+
+    # OFF 失敗→ON 復旧経路 vs OFF 成功→OFF 保持→ON 復旧最悪経路 の大きい方
+    off_fail_path = req_timeout + 2 * set_state_worst
+    off_ok_on_fail_path = req_timeout + per_attempt + off_duration + set_state_worst
+    return max(off_fail_path, off_ok_on_fail_path)
 
 
 @dataclass
@@ -154,15 +201,102 @@ class EnvChecker:
         return compute_exit_code(self.results)
 
     def check_python_version(self) -> None:
-        """Python バージョンが 3.9 以上か確認する。"""
+        """Python バージョンが 3.10 以上か確認する。"""
         v = sys.version_info
-        if v >= (3, 9):
+        if v >= (3, 10):
             self.ok(f"Python {v.major}.{v.minor}.{v.micro} が使用されています")
         else:
             self.error(
-                f"Python {v.major}.{v.minor}.{v.micro} は非対応です（3.9 以上が必要）",
+                f"Python {v.major}.{v.minor}.{v.micro} は非対応です（3.10 以上が必要）",
                 hint="https://www.python.org/downloads/ から最新版をインストールしてください",
             )
+
+    def check_power_cycle_timeout_margin(
+        self,
+        cfg: Config,
+        *,
+        timeout_stop_sec: int = _DEFAULT_SYSTEMD_TIMEOUT_STOP_SEC,
+    ) -> None:
+        """電源サイクル最悪所要時間が systemd の TimeoutStopSec を超えないか確認する。"""
+        worst_sec = estimate_power_cycle_worst_case_seconds(cfg)
+        if worst_sec > timeout_stop_sec:
+            recommended = worst_sec + 30
+            self.warn(
+                f"電源サイクルの最悪所要時間見積もり ({worst_sec}秒) が "
+                f"systemd 既定の TimeoutStopSec ({timeout_stop_sec}秒) を超えています",
+                hint=(
+                    f"systemd/router-monitor.service の TimeoutStopSec を {recommended} 以上に引き上げるか、"
+                    "home_assistant.request_timeout_seconds / retries を見直してください"
+                ),
+            )
+        else:
+            self.ok(
+                f"電源サイクル最悪所要時間見積もり: {worst_sec}秒 "
+                f"(TimeoutStopSec={timeout_stop_sec}秒 以内)"
+            )
+
+    def check_dashboard_env(self, env_path: str) -> None:
+        """同一ディレクトリに .dashboard.env が存在する場合、プレースホルダ値とパーミッションを検査する。"""
+        dashboard_env = Path(env_path).parent / ".dashboard.env"
+        if not dashboard_env.is_file():
+            return
+
+        if os.name == "posix":
+            try:
+                mode = stat.S_IMODE(dashboard_env.stat().st_mode)
+                if mode & 0o077:
+                    self.warn(
+                        f"{dashboard_env} のパーミッションが緩すぎます (現在: {oct(mode)})",
+                        hint=f"chmod 600 {dashboard_env} を実行してください",
+                    )
+            except OSError:
+                pass
+
+        try:
+            values = dotenv_values(dashboard_env)
+        except OSError as exc:
+            self.warn(f"{dashboard_env} を読み込めませんでした: {exc}")
+            return
+
+        has_issue = False
+        raw_basic = (values.get("DASHBOARD_BASIC_AUTH") or "").strip()
+        if raw_basic:
+            user, sep, pwd = raw_basic.partition(":")
+            if sep != ":" or not user or not pwd:
+                self.error(
+                    f"{dashboard_env} の DASHBOARD_BASIC_AUTH が不正な形式です",
+                    hint="'user:pass' 形式で設定してください",
+                )
+                has_issue = True
+            elif pwd.strip().lower() in _DASHBOARD_PLACEHOLDER_PASSWORDS:
+                self.error(
+                    f"{dashboard_env} の DASHBOARD_BASIC_AUTH がテンプレート（ダミー値）のままです",
+                    hint="openssl rand -base64 24 などで生成した強力なパスワードへ変更してください",
+                )
+                has_issue = True
+
+        raw_token = (values.get("DASHBOARD_AUTH_TOKEN") or "").strip()
+        if raw_token and raw_token.lower() in _DASHBOARD_PLACEHOLDER_TOKENS:
+            self.error(
+                f"{dashboard_env} の DASHBOARD_AUTH_TOKEN がテンプレート（ダミー値）のままです",
+                hint="強力なランダムトークンへ変更してください",
+            )
+            has_issue = True
+
+        raw_hosts = (values.get("DASHBOARD_ALLOWED_HOSTS") or "").strip()
+        if raw_hosts:
+            hosts = [h.strip().lower() for h in raw_hosts.split(",") if h.strip()]
+            placeholder_hosts = [h for h in hosts if h in _DASHBOARD_PLACEHOLDER_HOSTS]
+            if placeholder_hosts:
+                self.warn(
+                    f"{dashboard_env} の DASHBOARD_ALLOWED_HOSTS にテンプレート値が含まれています: "
+                    f"{', '.join(placeholder_hosts)}",
+                    hint="実際のホスト名へ書き換えてください",
+                )
+                has_issue = True
+
+        if not has_issue:
+            self.ok(f"{dashboard_env.name} の認証・ホスト設定を確認しました")
 
     def check_external_commands(self, *, arp_enabled: bool = False) -> None:
         """監視で使用する外部コマンド（ping / arping / nmcli / bluetoothctl）の有無を確認する。"""
@@ -246,6 +380,11 @@ class EnvChecker:
         self.add_diagnostics(diagnostics)
 
         self.check_external_commands(arp_enabled=bool(cfg is not None and cfg.arp.enabled))
+
+        if cfg is not None:
+            self.check_power_cycle_timeout_margin(cfg)
+
+        self.check_dashboard_env(env_path)
 
         ha_token_error = any(d.category == "ha_token" and d.level == "error" for d in diagnostics)
         if check_ha and cfg is not None and not ha_token_error:

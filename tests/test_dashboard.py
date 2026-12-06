@@ -1221,3 +1221,85 @@ def test_dashboard_static_and_html_auto_reload_and_oserror_fallback(tmp_path, mo
     finally:
         _stop_server(server, thread)
 
+
+def test_resolve_auth_config_rejects_placeholder_credentials():
+    for bad_basic in (
+        "admin:change-me-to-a-long-random-password",
+        "admin:password",
+        "user:CHANGE-ME",
+    ):
+        with pytest.raises(ValueError, match="テンプレート|ダミー"):
+            dashboard.resolve_auth_config("127.0.0.1", basic_auth=bad_basic)
+
+    for bad_token in ("your-secret", "change-me", "YOUR-SECRET-TOKEN"):
+        with pytest.raises(ValueError, match="テンプレート|ダミー"):
+            dashboard.resolve_auth_config("0.0.0.0", auth_token=bad_token)
+
+
+def test_dashboard_head_request_and_503_broken_pipe_handling(tmp_path, monkeypatch):
+    import http.client
+    import sqlite3
+
+    monkeypatch.delenv("DASHBOARD_BASIC_AUTH", raising=False)
+    monkeypatch.delenv("DASHBOARD_AUTH_TOKEN", raising=False)
+    cfg = make_config(tmp_path)
+    server, port, thread = _start_server(cfg)
+    try:
+        # 1. GET vs HEAD on / returns matching status and Content-Length with empty HEAD body
+        st_get, hdr_get, body_get = _http_get(port, "/")
+        assert st_get == 200
+        assert len(body_get) > 0
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("HEAD", "/", headers={"Host": f"127.0.0.1:{port}"})
+            resp = conn.getresponse()
+            head_body = resp.read()
+            assert resp.status == 200
+            assert head_body == b""
+            assert int(resp.getheader("Content-Length") or "0") == len(body_get)
+            etag = resp.getheader("ETag")
+            assert etag == hdr_get["ETag"]
+
+            # 2. HEAD with matching If-None-Match returns 304
+            conn.request(
+                "HEAD",
+                "/",
+                headers={"Host": f"127.0.0.1:{port}", "If-None-Match": etag or ""},
+            )
+            resp_304 = conn.getresponse()
+            assert resp_304.status == 304
+            assert resp_304.read() == b""
+        finally:
+            conn.close()
+
+        # 3. SQLite OperationalError maps to 503 with Retry-After
+        monkeypatch.setattr(
+            server.service,
+            "get_summary",
+            lambda **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+        )
+        st_db, hdr_db, body_db = _http_get(port, "/api/summary")
+        assert st_db == 503
+        assert hdr_db.get("Retry-After") == "2"
+        assert b"database temporarily unavailable" in body_db
+    finally:
+        _stop_server(server, thread)
+
+    # 4. BrokenPipeError during 503 concurrency-limit response does not escape handler
+    handler = dashboard.DashboardHandler.__new__(dashboard.DashboardHandler)
+    handler.server = dashboard.DashboardServer(
+        ("127.0.0.1", 0),
+        dashboard.DashboardHandler,
+        cfg,
+        max_concurrent=1,
+    )
+    try:
+        handler.server._concurrency_sem.acquire(blocking=False)
+        handler.path = "/"
+        handler._send_json = lambda *a, **kw: (_ for _ in ()).throw(BrokenPipeError("gone"))  # type: ignore[method-assign]
+        handler.do_GET()  # must not raise
+    finally:
+        handler.server.server_close()
+
+

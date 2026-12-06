@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import socket
+import sqlite3
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,6 +55,25 @@ from router_monitor.dashboard_service import (
 logger = logging.getLogger("router_monitor.dashboard")
 
 DEFAULT_MAX_CONCURRENT = 16
+_PLACEHOLDER_BASIC_AUTH_PASSWORDS = frozenset(
+    {
+        "change-me-to-a-long-random-password",
+        "change-me",
+        "changeme",
+        "your-password",
+        "your_password",
+        "password",
+    }
+)
+_PLACEHOLDER_AUTH_TOKENS = frozenset(
+    {
+        "your-secret",
+        "your-secret-token",
+        "change-me",
+        "changeme",
+        "change-me-to-a-long-random-token",
+    }
+)
 WEB_DIR = Path(__file__).resolve().parent / "router_monitor" / "web"
 TEMPLATE_PATH = WEB_DIR / "index.html"
 
@@ -300,6 +320,17 @@ def resolve_auth_config(
             raise ValueError(
                 "DASHBOARD_BASIC_AUTH は 'user:pass' 形式（ユーザー名・パスワードともに空不可）で指定してください"
             )
+        if pwd.strip().lower() in _PLACEHOLDER_BASIC_AUTH_PASSWORDS:
+            raise ValueError(
+                "DASHBOARD_BASIC_AUTH にテンプレート／ダミーのパスワードは使用できません。"
+                "ランダムなパスワードへ変更してください。"
+            )
+
+    if token_val is not None and token_val.lower() in _PLACEHOLDER_AUTH_TOKENS:
+        raise ValueError(
+            "DASHBOARD_AUTH_TOKEN にテンプレート／ダミーのトークンは使用できません。"
+            "ランダムなトークンへ変更してください。"
+        )
 
     if not is_loopback_host(host) and basic_val is None and token_val is None:
         if allow_insecure_no_auth:
@@ -498,9 +529,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
     timeout = 10
     protocol_version = "HTTP/1.1"
     _idle_keepalive: bool = False
+    _head_only: bool = False
 
     def setup(self) -> None:
         self._idle_keepalive = False
+        self._head_only = False
         super().setup()
 
     def parse_request(self) -> bool:
@@ -512,16 +545,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._idle_keepalive = not self.close_connection
 
     def do_GET(self) -> None:
+        self._handle_request(head_only=False)
+
+    def do_HEAD(self) -> None:
+        self._handle_request(head_only=True)
+
+    def _handle_request(self, *, head_only: bool) -> None:
+        self._head_only = head_only
         srv = cast(DashboardServer, self.server)
         acquired = srv._concurrency_sem.acquire(blocking=False)
         if not acquired:
             logger.warning("Concurrency limit reached (%d), returning 503", srv.max_concurrent)
-            self._send_json(
-                {"error": "service temporarily unavailable"},
-                status=503,
-                extra_headers={"Retry-After": "1", "Connection": "close"},
-                enable_compression=False,
-            )
+            try:
+                self._send_json(
+                    {"error": "service temporarily unavailable"},
+                    status=503,
+                    extra_headers={"Retry-After": "1", "Connection": "close"},
+                    enable_compression=False,
+                )
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                logger.debug("Client connection closed while sending 503 for %s", self.path)
             return
 
         try:
@@ -552,10 +595,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._dispatch_get(srv)
         except ServiceValidationError as exc:
             self._send_json({"error": str(exc)}, status=400, enable_compression=False)
+        except sqlite3.OperationalError as exc:
+            logger.warning("SQLite temporarily unavailable while handling %s: %s", self.path, exc)
+            self._send_json(
+                {"error": "database temporarily unavailable"},
+                status=503,
+                extra_headers={"Retry-After": "2"},
+                enable_compression=False,
+            )
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             logger.debug("Client connection closed while handling %s", self.path)
         except Exception:
-            logger.exception("Unhandled exception while handling GET %s", self.path)
+            logger.exception(
+                "Unhandled exception while handling %s %s",
+                "HEAD" if head_only else "GET",
+                self.path,
+            )
             try:
                 self._send_json(
                     {"error": "internal server error"},
@@ -731,7 +786,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if not self._head_only:
+            self.wfile.write(body)
 
     def log_error(self, format: str, *args: Any) -> None:
         is_timeout = (
