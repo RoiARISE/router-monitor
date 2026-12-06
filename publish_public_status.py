@@ -10,6 +10,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
@@ -34,8 +35,18 @@ RECOMMENDED_MIN_INTERVAL_SECONDS = 120
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 15
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BACKOFF_SECONDS = 2.0
+_LOCAL_HTTP_ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_BEARER_TOKEN_RE = re.compile(r"(?i)(Bearer\s+)[^\s'\"\\,;]+")
 
 _log = logging.getLogger("publish_public_status")
+
+
+def _sanitize_text(text: str, token: str) -> str:
+    """ログ・例外メッセージから認証トークンをマスクして返す。"""
+    msg = _BEARER_TOKEN_RE.sub(r"\1<redacted>", text)
+    if token:
+        msg = msg.replace(token, "<redacted>")
+    return msg
 
 
 def parse_push_interval(
@@ -95,8 +106,14 @@ def load_push_settings(
         if not url:
             raise ValueError("PUBLIC_STATUS_PUSH_URL が設定されていません")
         parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        hostname = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or not hostname:
             raise ValueError(f"PUBLIC_STATUS_PUSH_URL が不正な URL です: {url!r}")
+        if parsed.scheme == "http" and hostname not in _LOCAL_HTTP_ALLOWED_HOSTS:
+            raise ValueError(
+                "PUBLIC_STATUS_PUSH_URL は localhost / 127.0.0.1 / ::1 以外では "
+                f"https スキームが必須です: {url!r}"
+            )
         if not token:
             raise ValueError("PUBLIC_STATUS_PUSH_TOKEN が設定されていません")
 
@@ -131,20 +148,29 @@ def push_snapshot(
                 data=payload_bytes,
                 headers=headers,
                 timeout=timeout_seconds,
+                allow_redirects=False,
             )
             if 200 <= resp.status_code < 300:
                 return resp
 
+            # リダイレクトは Authorization 漏洩防止・設定不備検知のため即時失敗とする
+            if 300 <= resp.status_code < 400:
+                raise RuntimeError(
+                    f"push rejected with unexpected redirect HTTP {resp.status_code}"
+                )
+
             # 4xx（429 Too Many Requests を除く）は設定・ペイロード不備のため即時失敗とする
             if 400 <= resp.status_code < 500 and resp.status_code != 429:
-                body_preview = (resp.text or "")[:200]
+                sanitized_body = _sanitize_text(resp.text or "", token)
+                body_preview = " ".join(sanitized_body.split())[:200]
                 raise RuntimeError(
                     f"push rejected with HTTP {resp.status_code}: {body_preview}"
                 )
 
             last_exc = RuntimeError(f"push failed with HTTP {resp.status_code}")
         except requests.RequestException as exc:
-            last_exc = exc
+            sanitized_err = _sanitize_text(f"{type(exc).__name__}: {exc}", token)
+            last_exc = requests.RequestException(sanitized_err)
 
         if attempt < attempts:
             delay = backoff_seconds * (2 ** (attempt - 1))
@@ -152,13 +178,13 @@ def push_snapshot(
                 "push attempt %d/%d failed (%s); retrying in %.1fs",
                 attempt,
                 attempts,
-                last_exc,
+                _sanitize_text(str(last_exc), token),
                 delay,
             )
             sleep_fn(delay)
 
     assert last_exc is not None
-    raise last_exc
+    raise last_exc from None
 
 
 def build_and_serialize_snapshot(
@@ -247,7 +273,10 @@ def _run_loop(
                     resp.status_code,
                 )
             except Exception as exc:
-                _log.error("public snapshot push cycle failed: %s", exc)
+                _log.error(
+                    "public snapshot push cycle failed: %s",
+                    _sanitize_text(str(exc), token),
+                )
 
             if stop.wait(timeout=interval_seconds):
                 break

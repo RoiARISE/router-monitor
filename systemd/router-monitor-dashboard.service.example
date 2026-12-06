@@ -40,8 +40,8 @@ CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=true
 LockPersonality=true
-# 監視本体用の秘密鍵 (.env) をダッシュボードプロセスから完全に遮断する
-InaccessiblePaths=/path/to/router-monitor/.env
+# 監視本体用の秘密鍵 (.env) および公開ステータス送信トークン (.public-status.env) を完全遮断する
+InaccessiblePaths=-/path/to/router-monitor/.env -/path/to/router-monitor/.public-status.env
 
 [Install]
 WantedBy=multi-user.target

@@ -179,8 +179,16 @@ describe("router-monitor-public-status worker", () => {
     expect(res3.status).toBe(400);
   });
 
-  it("rejects RFC1918 and CGNAT IP literals anywhere in payload with 400", async () => {
-    for (const ip of ["192.168.1.1", "10.0.0.5", "172.16.12.3", "100.64.0.1"]) {
+  it("rejects RFC1918, CGNAT, loopback, and link-local IP literals anywhere in payload with 400", async () => {
+    for (const ip of [
+      "192.168.1.1",
+      "10.0.0.5",
+      "172.16.12.3",
+      "100.64.0.1",
+      "127.0.0.1",
+      "127.255.0.1",
+      "169.254.169.254",
+    ]) {
       const payload = makeValidSnapshot({
         status: { monitor_state: `ok via ${ip}` },
       });
@@ -223,6 +231,26 @@ describe("router-monitor-public-status worker", () => {
       headers: { "If-None-Match": etag! },
     });
     expect(notModRes.status).toBe(304);
+
+    const weakNotModRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status", {
+      headers: { "If-None-Match": `W/${etag!}` },
+    });
+    expect(weakNotModRes.status).toBe(304);
+
+    const multiNotModRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status", {
+      headers: { "If-None-Match": `"other-etag", W/${etag!}, "another"` },
+    });
+    expect(multiNotModRes.status).toBe(304);
+
+    const wildcardNotModRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status", {
+      headers: { "If-None-Match": "*" },
+    });
+    expect(wildcardNotModRes.status).toBe(304);
+
+    const mismatchRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status", {
+      headers: { "If-None-Match": `"non-matching-etag"` },
+    });
+    expect(mismatchRes.status).toBe(200);
 
     const headRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status", {
       method: "HEAD",

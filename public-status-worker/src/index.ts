@@ -31,6 +31,8 @@ const FORBIDDEN_KEYS = new Set([
 
 const PRIVATE_IP_PATTERNS: RegExp[] = [
   /(?<![.\d])10\.(?:\d{1,3}\.){2}\d{1,3}(?![.\d])/,
+  /(?<![.\d])127\.(?:\d{1,3}\.){2}\d{1,3}(?![.\d])/,
+  /(?<![.\d])169\.254\.\d{1,3}\.\d{1,3}(?![.\d])/,
   /(?<![.\d])172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(?![.\d])/,
   /(?<![.\d])192\.168\.\d{1,3}\.\d{1,3}(?![.\d])/,
   /(?<![.\d])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?![.\d])/,
@@ -83,6 +85,24 @@ function jsonResponse(
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function matchesIfNoneMatch(headerValue: string | null, currentEtag: string): boolean {
+  if (!headerValue) return false;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return false;
+  if (trimmed === "*") return true;
+
+  const normalizedCurrent = currentEtag.trim().replace(/^W\//, "");
+  for (const part of trimmed.split(",")) {
+    const candidate = part.trim();
+    if (!candidate) continue;
+    if (candidate === "*") return true;
+    if (candidate.replace(/^W\//, "") === normalizedCurrent) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function sha256Hex(input: string): Promise<string> {
@@ -345,7 +365,7 @@ async function handleGetPublicStatus(request: Request, env: Env): Promise<Respon
     "Cache-Control": "public, max-age=60, stale-while-revalidate=120",
   };
 
-  if (request.headers.get("If-None-Match") === etag) {
+  if (matchesIfNoneMatch(request.headers.get("If-None-Match"), etag)) {
     return new Response(null, {
       status: 304,
       headers: {

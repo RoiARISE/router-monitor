@@ -335,6 +335,32 @@ def test_load_push_settings_validation() -> None:
     assert token == "secret-token"
     assert interval == 240
 
+    # 外部ホストへの http:// は平文トークン送信防止のため拒否
+    with pytest.raises(ValueError, match="https"):
+        pub.load_push_settings(
+            {
+                "PUBLIC_STATUS_PUSH_URL": "http://status.example.com/api/internal/snapshot",
+                "PUBLIC_STATUS_PUSH_TOKEN": "secret-token",
+            },
+            require_push_credentials=True,
+        )
+
+    # ローカル検証用の localhost / 127.0.0.1 / ::1 は http:// を許可
+    for local_url in (
+        "http://localhost:8787/api/internal/snapshot",
+        "http://127.0.0.1:8787/api/internal/snapshot",
+        "http://[::1]:8787/api/internal/snapshot",
+    ):
+        got_url, got_token, _ = pub.load_push_settings(
+            {
+                "PUBLIC_STATUS_PUSH_URL": local_url,
+                "PUBLIC_STATUS_PUSH_TOKEN": "secret-token",
+            },
+            require_push_credentials=True,
+        )
+        assert got_url == local_url
+        assert got_token == "secret-token"
+
 
 def test_cli_dry_run_makes_no_network_call(
     tmp_path: Path,
@@ -396,8 +422,23 @@ def test_push_snapshot_headers_and_retries() -> None:
     calls: List[Dict[str, Any]] = []
     sleeps: List[float] = []
 
-    def _fake_put(url: str, *, data: bytes, headers: Dict[str, str], timeout: int):
-        calls.append({"url": url, "data": data, "headers": headers, "timeout": timeout})
+    def _fake_put(
+        url: str,
+        *,
+        data: bytes,
+        headers: Dict[str, str],
+        timeout: int,
+        allow_redirects: bool,
+    ):
+        calls.append(
+            {
+                "url": url,
+                "data": data,
+                "headers": headers,
+                "timeout": timeout,
+                "allow_redirects": allow_redirects,
+            }
+        )
         if len(calls) < 3:
             return SimpleNamespace(status_code=503, text="unavailable")
         return SimpleNamespace(status_code=200, text="ok")
@@ -416,17 +457,29 @@ def test_push_snapshot_headers_and_retries() -> None:
     assert sleeps == [1.5, 3.0]
     assert calls[0]["headers"]["Authorization"] == "Bearer tok-123"
     assert calls[0]["headers"]["Content-Type"].startswith("application/json")
+    assert all(c["allow_redirects"] is False for c in calls)
 
 
-def test_push_snapshot_does_not_retry_4xx() -> None:
+def test_push_snapshot_does_not_retry_4xx_and_redacts_token() -> None:
     calls = 0
 
-    def _fake_put(url: str, *, data: bytes, headers: Dict[str, str], timeout: int):
+    def _fake_put(
+        url: str,
+        *,
+        data: bytes,
+        headers: Dict[str, str],
+        timeout: int,
+        allow_redirects: bool,
+    ):
         nonlocal calls
         calls += 1
-        return SimpleNamespace(status_code=401, text="unauthorized")
+        assert allow_redirects is False
+        return SimpleNamespace(
+            status_code=401,
+            text="unauthorized: bad-tok leaked with Authorization: Bearer bad-tok",
+        )
 
-    with pytest.raises(RuntimeError, match="HTTP 401"):
+    with pytest.raises(RuntimeError, match="HTTP 401") as exc_info:
         pub.push_snapshot(
             "https://status.example.com/api/internal/snapshot",
             "bad-tok",
@@ -435,6 +488,68 @@ def test_push_snapshot_does_not_retry_4xx() -> None:
             put_fn=_fake_put,
         )
     assert calls == 1
+    assert "bad-tok" not in str(exc_info.value)
+    assert "<redacted>" in str(exc_info.value)
+
+
+def test_push_snapshot_rejects_redirect_without_retry() -> None:
+    calls = 0
+
+    def _fake_put(
+        url: str,
+        *,
+        data: bytes,
+        headers: Dict[str, str],
+        timeout: int,
+        allow_redirects: bool,
+    ):
+        nonlocal calls
+        calls += 1
+        assert allow_redirects is False
+        return SimpleNamespace(status_code=302, text="redirect")
+
+    with pytest.raises(RuntimeError, match="redirect HTTP 302"):
+        pub.push_snapshot(
+            "https://status.example.com/api/internal/snapshot",
+            "secret-tok",
+            b"{}",
+            max_retries=3,
+            put_fn=_fake_put,
+        )
+    assert calls == 1
+
+
+def test_push_snapshot_redacts_token_in_request_exception_and_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def _fake_put(
+        url: str,
+        *,
+        data: bytes,
+        headers: Dict[str, str],
+        timeout: int,
+        allow_redirects: bool,
+    ):
+        raise requests.ConnectionError(
+            "proxy failed for token=super-secret-xyz header=Bearer super-secret-xyz"
+        )
+
+    with caplog.at_level(logging.WARNING, logger="publish_public_status"):
+        with pytest.raises(requests.RequestException) as exc_info:
+            pub.push_snapshot(
+                "https://status.example.com/api/internal/snapshot",
+                "super-secret-xyz",
+                b"{}",
+                max_retries=2,
+                backoff_seconds=0.0,
+                put_fn=_fake_put,
+                sleep_fn=lambda _d: None,
+            )
+
+    assert "super-secret-xyz" not in str(exc_info.value)
+    assert "<redacted>" in str(exc_info.value)
+    assert "super-secret-xyz" not in caplog.text
+    assert "<redacted>" in caplog.text
 
 
 def test_run_loop_exits_cleanly_on_stop_event(

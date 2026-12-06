@@ -39,8 +39,8 @@ CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=true
 LockPersonality=true
-# 秘密鍵 (.env) および外部ダッシュボード用認証情報 (.dashboard.env) を完全遮断する
-InaccessiblePaths=-/path/to/router-monitor/.env -/path/to/router-monitor/.dashboard.env
+# 秘密鍵 (.env)・外部ダッシュボード用認証情報 (.dashboard.env)・公開ステータス送信トークン (.public-status.env) を完全遮断する
+InaccessiblePaths=-/path/to/router-monitor/.env -/path/to/router-monitor/.dashboard.env -/path/to/router-monitor/.public-status.env
 
 [Install]
 WantedBy=multi-user.target
