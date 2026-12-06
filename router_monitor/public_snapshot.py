@@ -83,16 +83,21 @@ INCIDENT_KIND_LABELS: Dict[str, str] = {
 }
 DEFAULT_INCIDENT_LABEL = "回線品質イベント"
 
-# プライベート / CGNAT / リンクローカル / ULA IP 検出用パターン
+# プライベート / CGNAT / リンクローカル / ULA / ループバック / 射影IPv6 検出用パターン
 _IPV4_CANDIDATE_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _IPV6_CANDIDATE_RE = re.compile(
-    r"(?<![0-9a-fA-F:])(?:fe80|f[cd][0-9a-fA-F]{2}):[0-9a-fA-F:]*(?<![:])",
+    r"(?<![0-9a-fA-F:])(?:"
+    r"(?:fe80|f[cd][0-9a-fA-F]{2}):[0-9a-fA-F:]*(?<![:])"
+    r"|::1"
+    r"|(?:0{1,4}:){7}0{0,3}1"
+    r"|::ffff:(?:[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,4}|(?:\d{1,3}\.){3}\d{1,3})"
+    r")(?![0-9a-fA-F:])",
     re.IGNORECASE,
 )
 
 
 def _is_restricted_ip(raw_ip: str) -> bool:
-    """RFC1918 / CGNAT / link-local / ULA / loopback に該当するか判定する。"""
+    """RFC1918 / CGNAT / link-local / ULA / loopback / unspecified / IPv4-mapped に該当するか判定する。"""
     try:
         addr = ipaddress.ip_address(raw_ip)
     except ValueError:
@@ -100,9 +105,18 @@ def _is_restricted_ip(raw_ip: str) -> bool:
 
     if isinstance(addr, ipaddress.IPv4Address):
         cgnat = ipaddress.IPv4Network("100.64.0.0/10")
-        return addr.is_private or addr.is_link_local or addr.is_loopback or addr in cgnat
+        return (
+            addr.is_private
+            or addr.is_link_local
+            or addr.is_loopback
+            or addr.is_unspecified
+            or addr in cgnat
+        )
 
-    return addr.is_private or addr.is_link_local or addr.is_loopback
+    if addr.ipv4_mapped is not None:
+        return True
+
+    return addr.is_private or addr.is_link_local or addr.is_loopback or addr.is_unspecified
 
 
 def _derive_monitor_state(monitor: Dict[str, Any]) -> str:

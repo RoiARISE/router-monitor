@@ -174,13 +174,22 @@ describe("router-monitor-public-status worker", () => {
     const res2 = await putSnapshot(withWanIpKey);
     expect(res2.status).toBe(400);
 
+    for (const syncedKey of ["ip_address", "previous_ip"]) {
+      const withSyncedKey = makeValidSnapshot({
+        status: { [syncedKey]: "8.8.8.8" },
+      });
+      const resSynced = await putSnapshot(withSyncedKey);
+      expect(resSynced.status).toBe(400);
+    }
+
     const withExtraTopKey = { ...makeValidSnapshot(), extra_field: 123 };
     const res3 = await putSnapshot(withExtraTopKey);
     expect(res3.status).toBe(400);
   });
 
-  it("rejects RFC1918, CGNAT, loopback, and link-local IP literals anywhere in payload with 400", async () => {
+  it("rejects RFC1918, CGNAT, loopback, link-local, unspecified, and IPv6 restricted literals with 400", async () => {
     for (const ip of [
+      "0.0.0.0",
       "192.168.1.1",
       "10.0.0.5",
       "172.16.12.3",
@@ -188,6 +197,12 @@ describe("router-monitor-public-status worker", () => {
       "127.0.0.1",
       "127.255.0.1",
       "169.254.169.254",
+      "::1",
+      "0:0:0:0:0:0:0:1",
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "fe80::1",
+      "fd12:3456:789a::1",
     ]) {
       const payload = makeValidSnapshot({
         status: { monitor_state: `ok via ${ip}` },
@@ -212,6 +227,7 @@ describe("router-monitor-public-status worker", () => {
     expect(etag).toBeTruthy();
     expect(getRes.headers.get("Cache-Control")).toBe("public, max-age=60, stale-while-revalidate=120");
     expect(getRes.headers.get("Content-Security-Policy")).toContain("default-src 'self'");
+    expect(getRes.headers.get("Content-Security-Policy")).toContain("base-uri 'none'");
     expect(getRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(getRes.headers.get("X-Frame-Options")).toBe("DENY");
     expect(getRes.headers.get("Referrer-Policy")).toBe("no-referrer");
@@ -259,20 +275,40 @@ describe("router-monitor-public-status worker", () => {
     expect(await headRes.text()).toBe("");
   });
 
-  it("marks snapshot as stale when generated_at is older than threshold", async () => {
+  it("computes freshness from worker received_at rather than skewed sender clock, with legacy fallback", async () => {
     const twentyMinutesAgo = new Date(Date.now() - 20 * 60 * 1000).toISOString();
-    const oldSnap = makeValidSnapshot({
+    const skewedSnap = makeValidSnapshot({
       generated_at: twentyMinutesAgo,
       push_interval_seconds: 180,
     });
-    const putRes = await putSnapshot(oldSnap);
+    const putRes = await putSnapshot(skewedSnap);
     expect(putRes.status).toBe(200);
 
-    const getRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status");
-    expect(getRes.status).toBe(200);
-    const body = await getRes.json<{ stale: boolean; age_seconds: number }>();
-    expect(body.stale).toBe(true);
-    expect(body.age_seconds).toBeGreaterThanOrEqual(1190);
+    // Freshly received snapshot must not be marked stale even if sender clock was behind
+    const freshRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status");
+    expect(freshRes.status).toBe(200);
+    const freshBody = await freshRes.json<{ stale: boolean; age_seconds: number; received_at?: string }>();
+    expect(freshBody.stale).toBe(false);
+    expect(freshBody.age_seconds).toBeLessThan(30);
+    expect(typeof freshBody.received_at).toBe("string");
+
+    // Stale when received_at metadata is older than threshold
+    await env.STATUS_KV.put("snapshot:latest", JSON.stringify(makeValidSnapshot({ push_interval_seconds: 180 })), {
+      metadata: { received_at: twentyMinutesAgo },
+    });
+    const staleRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status");
+    expect(staleRes.status).toBe(200);
+    const staleBody = await staleRes.json<{ stale: boolean; age_seconds: number }>();
+    expect(staleBody.stale).toBe(true);
+    expect(staleBody.age_seconds).toBeGreaterThanOrEqual(1190);
+
+    // Legacy KV entry without metadata falls back to generated_at
+    await env.STATUS_KV.put("snapshot:latest", JSON.stringify(skewedSnap));
+    const legacyRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status");
+    expect(legacyRes.status).toBe(200);
+    const legacyBody = await legacyRes.json<{ stale: boolean; age_seconds: number }>();
+    expect(legacyBody.stale).toBe(true);
+    expect(legacyBody.age_seconds).toBeGreaterThanOrEqual(1190);
   });
 
   it("serves static HTML with security headers on /", async () => {

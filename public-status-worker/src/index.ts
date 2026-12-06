@@ -26,10 +26,13 @@ const FORBIDDEN_KEYS = new Set([
   "host",
   "hostname",
   "ip",
+  "ip_address",
+  "previous_ip",
   "address",
 ]);
 
 const PRIVATE_IP_PATTERNS: RegExp[] = [
+  /(?<![.\d])0\.(?:\d{1,3}\.){2}\d{1,3}(?![.\d])/,
   /(?<![.\d])10\.(?:\d{1,3}\.){2}\d{1,3}(?![.\d])/,
   /(?<![.\d])127\.(?:\d{1,3}\.){2}\d{1,3}(?![.\d])/,
   /(?<![.\d])169\.254\.\d{1,3}\.\d{1,3}(?![.\d])/,
@@ -37,10 +40,12 @@ const PRIVATE_IP_PATTERNS: RegExp[] = [
   /(?<![.\d])192\.168\.\d{1,3}\.\d{1,3}(?![.\d])/,
   /(?<![.\d])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?![.\d])/,
   /(?<![0-9a-fA-F:])(?:fe80|f[cd][0-9a-fA-F]{2}):[0-9a-fA-F:]*(?![0-9a-fA-F:])/i,
+  /(?<![0-9a-fA-F:])::(?:1|ffff:(?:[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,4}|(?:\d{1,3}\.){3}\d{1,3}))(?![0-9a-fA-F:])/i,
+  /(?<![0-9a-fA-F:])(?:0{1,4}:){7}0{0,3}1(?![0-9a-fA-F:])/,
 ];
 
 const CSP_HEADER =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'";
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'";
 
 const SECURITY_HEADERS: Record<string, string> = {
   "Content-Security-Policy": CSP_HEADER,
@@ -48,6 +53,10 @@ const SECURITY_HEADERS: Record<string, string> = {
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "no-referrer",
 };
+
+interface SnapshotKvMetadata {
+  received_at?: string;
+}
 
 interface PublicSnapshot {
   schema_version: 1;
@@ -295,12 +304,16 @@ async function handlePutSnapshot(request: Request, env: Env): Promise<Response> 
     return jsonResponse({ error: validation.error }, 400);
   }
 
-  await env.STATUS_KV.put(KV_KEY, validation.normalized);
+  const receivedAtIso = new Date().toISOString();
+  await env.STATUS_KV.put(KV_KEY, validation.normalized, {
+    metadata: { received_at: receivedAtIso } satisfies SnapshotKvMetadata,
+  });
   const bytes = new TextEncoder().encode(validation.normalized).byteLength;
 
   logInfo("snapshot updated", {
     bytes,
     generated_at: validation.snapshot.generated_at,
+    received_at: receivedAtIso,
     push_interval_seconds: validation.snapshot.push_interval_seconds,
   });
 
@@ -309,6 +322,7 @@ async function handlePutSnapshot(request: Request, env: Env): Promise<Response> 
       ok: true,
       bytes,
       generated_at: validation.snapshot.generated_at,
+      received_at: receivedAtIso,
     },
     200,
     { "Cache-Control": "no-store" }
@@ -317,7 +331,10 @@ async function handlePutSnapshot(request: Request, env: Env): Promise<Response> 
 
 async function handleGetPublicStatus(request: Request, env: Env): Promise<Response> {
   const method = request.method.toUpperCase();
-  const raw = await env.STATUS_KV.get(KV_KEY, { cacheTtl: KV_CACHE_TTL_SECONDS });
+  const { value: raw, metadata } = await env.STATUS_KV.getWithMetadata<SnapshotKvMetadata>(KV_KEY, {
+    type: "text",
+    cacheTtl: KV_CACHE_TTL_SECONDS,
+  });
 
   if (raw === null) {
     return jsonResponse(
@@ -352,14 +369,18 @@ async function handleGetPublicStatus(request: Request, env: Env): Promise<Respon
   }
 
   const nowMs = Date.now();
-  const generatedMs = Date.parse(snapshot.generated_at);
-  const ageSeconds = Number.isFinite(generatedMs)
-    ? Math.max(0, Math.round((nowMs - generatedMs) / 1000))
+  const receivedAt =
+    typeof metadata?.received_at === "string" && !Number.isNaN(Date.parse(metadata.received_at))
+      ? metadata.received_at
+      : null;
+  const referenceMs = receivedAt !== null ? Date.parse(receivedAt) : Date.parse(snapshot.generated_at);
+  const ageSeconds = Number.isFinite(referenceMs)
+    ? Math.max(0, Math.round((nowMs - referenceMs) / 1000))
     : 0;
   const staleThreshold = Math.max(300, snapshot.push_interval_seconds * 3);
   const stale = ageSeconds > staleThreshold;
 
-  const etag = `"${(await sha256Hex(`${raw}:${stale ? "1" : "0"}`)).slice(0, 16)}"`;
+  const etag = `"${(await sha256Hex(`${raw}:${receivedAt ?? ""}:${stale ? "1" : "0"}`)).slice(0, 16)}"`;
   const cacheHeaders: Record<string, string> = {
     ETag: etag,
     "Cache-Control": "public, max-age=60, stale-while-revalidate=120",
@@ -378,6 +399,7 @@ async function handleGetPublicStatus(request: Request, env: Env): Promise<Respon
   return jsonResponse(
     {
       ...snapshot,
+      ...(receivedAt !== null ? { received_at: receivedAt } : {}),
       server_time: new Date(nowMs).toISOString(),
       age_seconds: ageSeconds,
       stale,

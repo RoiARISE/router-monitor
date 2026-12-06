@@ -264,14 +264,20 @@ def test_assert_snapshot_sanitized_detects_leaks(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="forbidden value"):
             assert_snapshot_sanitized(bad, forbidden_values=forbidden)
 
-    # 4. Private / CGNAT / link-local / ULA IP literals
+    # 4. Private / CGNAT / link-local / ULA / loopback / unspecified / IPv4-mapped IP literals
     for private_ip in (
+        "0.0.0.0",
+        "127.0.0.1",
+        "169.254.169.254",
         "192.168.10.1",
         "10.0.0.5",
         "172.16.5.10",
         "172.31.255.1",
         "100.64.1.2",
         "100.127.0.1",
+        "::1",
+        "0:0:0:0:0:0:0:1",
+        "::ffff:7f00:1",
         "fe80::1",
         "fd12:3456:789a::1",
         "fc00::1",
