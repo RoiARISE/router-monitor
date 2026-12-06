@@ -1568,6 +1568,65 @@ def test_run_cycle_survives_scheduler_failure():
         assert entry["event"] == "ping_cycle"
 
 
+def test_run_cycle_skips_state_machines_on_ping_probe_error():
+    from router_monitor.config import IcmpQualityConfig, QualityMonitorConfig
+    from router_monitor.probes import ProbeResult
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = make_config(
+            Path(tmp),
+            quality_monitor=QualityMonitorConfig(
+                icmp=IcmpQualityConfig(count=4, interval_ms=200),
+            ),
+        )
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        router_sm = MagicMock()
+        upstream_sm = MagicMock()
+
+        probe_err_results = {
+            ("icmp_router", "192.168.0.1"): ProbeResult(
+                probe_type="icmp_router",
+                target="192.168.0.1",
+                ok=False,
+                loss_pct=100.0,
+                error="'ping' command not found",
+                probe_error=True,
+            ),
+            ("icmp_v4", "1.1.1.1"): ProbeResult(
+                probe_type="icmp_v4",
+                target="1.1.1.1",
+                ok=False,
+                loss_pct=100.0,
+                error="'ping' command not found",
+                probe_error=True,
+            ),
+        }
+        with patch.object(monitor_main, "ping_targets_detailed", return_value=probe_err_results):
+            monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog)
+
+        router_sm.tick.assert_not_called()
+        upstream_sm.tick.assert_not_called()
+        router_sm.execute_power_cycle.assert_not_called()
+        router_sm.perform_power_cycle.assert_not_called()
+        entry = json.loads(Path(cfg.logging.events_path).read_text(encoding="utf-8").strip())
+        assert entry["event"] == "ping_probe_error"
+        assert entry["router_probe_error"] is True
+        assert entry["external_probe_error"] is True
+
+
+def test_main_exits_with_error_when_ping_missing(tmp_path, capsys):
+    cfg = make_config(tmp_path)
+    with (
+        patch.object(monitor_main, "load_config", return_value=cfg),
+        patch.object(monitor_main.shutil, "which", return_value=None),
+    ):
+        rc = monitor_main.main([])
+
+    assert rc == 1
+    assert "ping" in capsys.readouterr().err
+
+
+
 
 
 

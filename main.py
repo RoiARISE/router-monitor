@@ -20,6 +20,7 @@ import ipaddress
 import json
 import logging
 import os
+import shutil
 import signal
 import sys
 import threading
@@ -780,6 +781,37 @@ def run_cycle(
             extra_cycle_fields["external_v6_loss_pct"] = external_v6_loss_pct
 
         icmp_probe_results = list(detailed_results.values())
+
+        router_probe_error = bool(router_res is not None and router_res.probe_error)
+        primary_ext_results = ext_v4_results if config.ping_targets.external else ext_v6_results
+        external_probe_error = bool(
+            primary_ext_results
+            and not external_ok
+            and all(res.probe_error for res in primary_ext_results)
+        )
+        if router_probe_error or external_probe_error:
+            probe_errors = sorted(
+                {
+                    res.error
+                    for res in icmp_probe_results
+                    if res.probe_error and res.error
+                }
+            )
+            syslog.error(
+                "ICMP probe execution failed (router_probe_error=%s, external_probe_error=%s, errors=%s); "
+                "skipping state machine tick to avoid false reboot",
+                router_probe_error,
+                external_probe_error,
+                probe_errors,
+            )
+            jlog.log_event(
+                "ping_probe_error",
+                router_probe_error=router_probe_error,
+                external_probe_error=external_probe_error,
+                errors=probe_errors,
+            )
+            return
+
         if store is not None:
             samples_to_store = [res.to_sample_dict() for res in icmp_probe_results]
 
@@ -1074,6 +1106,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     except (ValueError, FileNotFoundError) as exc:
         syslog.error("config error: %s", exc)
         print(f"error: config error: {exc}", file=sys.stderr)
+        return 1
+
+    if shutil.which("ping") is None:
+        msg = "required command 'ping' not found in PATH"
+        syslog.error("%s", msg)
+        print(f"error: {msg}", file=sys.stderr)
         return 1
 
     lock_path = Path(config.logging.events_path).parent / ".router-monitor.lock"

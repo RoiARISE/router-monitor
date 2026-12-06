@@ -250,6 +250,7 @@ def test_ping_detailed_100_percent_loss_is_ok_false():
     with patch("router_monitor.probes.icmp.subprocess.run", return_value=_completed(1, stdout)):
         res = ping_detailed("192.0.2.1", count=4)
         assert res.ok is False
+        assert res.probe_error is False
         assert res.loss_pct == 100.0
         assert res.transmitted == 4
         assert res.received == 0
@@ -261,11 +262,13 @@ def test_ping_detailed_rejects_invalid_host_and_ip_version():
         for bad_host in ("", "-c1", "--help", "1.1.1.1; rm -rf /", "host name"):
             res = ping_detailed(bad_host)
             assert res.ok is False
+            assert res.probe_error is True
             assert res.loss_pct == 100.0
             assert res.error == "invalid host"
 
         res_ver = ping_detailed("1.1.1.1", ip_version=5)
         assert res_ver.ok is False
+        assert res_ver.probe_error is True
         assert "invalid ip_version" in (res_ver.error or "")
         mock_run.assert_not_called()
 
@@ -277,6 +280,7 @@ def test_ping_detailed_timeout_and_errors_and_safe_env():
     ) as mock_run:
         res = ping_detailed("1.1.1.1", count=4, timeout=2, interval_ms=200)
         assert res.ok is False
+        assert res.probe_error is False
         assert res.loss_pct == 100.0
         assert res.received == 0
         assert "timeout" in (res.error or "").lower()
@@ -285,12 +289,14 @@ def test_ping_detailed_timeout_and_errors_and_safe_env():
     with patch("router_monitor.probes.icmp.subprocess.run", side_effect=FileNotFoundError()):
         res_missing = ping_detailed("1.1.1.1")
         assert res_missing.ok is False
+        assert res_missing.probe_error is True
         assert res_missing.loss_pct == 100.0
         assert "not found" in (res_missing.error or "")
 
     with patch("router_monitor.probes.icmp.subprocess.run", side_effect=OSError("network down")):
         res_os = ping_detailed("1.1.1.1")
         assert res_os.ok is False
+        assert res_os.probe_error is True
         assert res_os.error == "network down"
 
     with patch.dict(os.environ, {"DISCORD_WEBHOOK_URL": "https://secret.example/hook"}, clear=False):

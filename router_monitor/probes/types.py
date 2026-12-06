@@ -27,6 +27,7 @@ class ProbeResult:
     metadata: Dict[str, Any] = field(default_factory=dict)
     ts: Optional[float] = None
     ts_iso: Optional[str] = None
+    probe_error: bool = False
 
     def to_sample_dict(
         self,

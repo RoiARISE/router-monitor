@@ -119,6 +119,7 @@ def ping_detailed(
             metadata=meta,
             ts=ts,
             ts_iso=ts_iso,
+            probe_error=True,
         )
 
     if ip_version not in (None, 4, 6):
@@ -133,6 +134,7 @@ def ping_detailed(
             metadata=meta,
             ts=ts,
             ts_iso=ts_iso,
+            probe_error=True,
         )
 
     safe_count = max(1, int(count))
@@ -188,6 +190,7 @@ def ping_detailed(
             metadata=meta,
             ts=ts,
             ts_iso=ts_iso,
+            probe_error=True,
         )
     except Exception as exc:
         _log.debug("ping_detailed failed for %s: %s", host, exc)
@@ -202,6 +205,7 @@ def ping_detailed(
             metadata=meta,
             ts=ts,
             ts_iso=ts_iso,
+            probe_error=True,
         )
 
     parsed = parse_ping_output(proc.stdout or "")
