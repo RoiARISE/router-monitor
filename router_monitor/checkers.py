@@ -92,9 +92,17 @@ def _parse_ping_rtt(output: str) -> Optional[float]:
 
     m = _RTT_SUMMARY_RE.search(output)
     if m:
-        return float(m.group(1))
+        try:
+            return float(m.group(1))
+        except ValueError:
+            pass
 
-    vals = [float(v) for v in _RTT_LINE_RE.findall(output)]
+    vals: List[float] = []
+    for v in _RTT_LINE_RE.findall(output):
+        try:
+            vals.append(float(v))
+        except ValueError:
+            continue
     if len(vals) == 1:
         return vals[0]
     if len(vals) > 1:
@@ -117,7 +125,7 @@ def ping_with_rtt(
     proc_timeout = max(timeout + 2, count * (timeout + 1) + 2)
     try:
         result = subprocess.run(
-            ["ping", "-c", str(count), "-W", str(timeout), "--", host],
+            ["ping", "-n", "-c", str(count), "-W", str(timeout), "--", host],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

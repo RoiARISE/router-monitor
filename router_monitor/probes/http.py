@@ -54,15 +54,20 @@ def http_check(
     try:
         t0 = time.monotonic()
         deadline = t0 + timeout
+        connect_timeout = min(5.0, float(timeout))
         with session.get(
             url,
-            timeout=timeout,
+            timeout=(connect_timeout, float(timeout)),
             allow_redirects=False,
             stream=True,
         ) as resp:
             read_bytes = 0
+            raw_sock = getattr(getattr(resp.raw, "_fp", None), "fp", None)
+            sock_obj = getattr(raw_sock, "raw", None)
+            sock_handle = getattr(sock_obj, "_sock", None)
             for chunk in resp.iter_content(chunk_size=8192):
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     return ProbeResult(
                         probe_type=probe_type,
                         target=target,
@@ -72,6 +77,11 @@ def http_check(
                         ts=ts,
                         ts_iso=ts_iso,
                     )
+                if sock_handle is not None and hasattr(sock_handle, "settimeout"):
+                    try:
+                        sock_handle.settimeout(remaining)
+                    except OSError:
+                        pass
                 if not chunk:
                     continue
                 read_bytes += len(chunk)

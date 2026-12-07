@@ -34,8 +34,12 @@ class EventName(str, Enum):
     UPSTREAM_STATE_INDETERMINATE_ROUTER_DOWN = "upstream_state_indeterminate_router_down"
     ROUTER_UP_BUT_UPSTREAM_DOWN_CANCELLING_POWER_CYCLE = "router_up_but_upstream_down_cancelling_power_cycle"
     HOST_LINK_DOWN_CANCELLING_UPSTREAM_POWER_CYCLE = "host_link_down_cancelling_upstream_power_cycle"
+    HOST_LINK_DOWN_CANCELLING_POWER_CYCLE = "host_link_down_cancelling_power_cycle"
+    HOST_LINK_DOWN_SKIPPING_ROUTER_FAILURE = "host_link_down_skipping_router_failure"
     CONTRADICTORY_PING_IN_DOWN_SKIPPING_POWER_CYCLE = "contradictory_ping_in_down_skipping_power_cycle"
     ROUTER_RECOVERED_FROM_DOWN_WITHOUT_POWER_CYCLE = "router_recovered_from_down_without_power_cycle"
+    PERSISTED_FAILED_STATE_SKIPPED = "persisted_failed_state_skipped"
+    PING_PROBE_ERROR = "ping_probe_error"
     DAILY_STABILITY_REPORT = "daily_stability_report"
     DAILY_REPORT_ERROR = "daily_report_error"
     REBOOT_SKIPPED_DUE_TO_LOCK = "reboot_skipped_due_to_lock"
@@ -50,7 +54,10 @@ class EventName(str, Enum):
     RELAY_STUCK_OFF_DETECTED = "relay_stuck_off_detected"
     RELAY_STUCK_OFF_RECOVERY_FAILED = "relay_stuck_off_recovery_failed"
     RELAY_STUCK_OFF_RECOVERED = "relay_stuck_off_recovered"
+    RELAY_STUCK_OFF_CLEARED_BY_ROUTER_PING = "relay_stuck_off_cleared_by_router_ping"
     STARTUP_ENSURE_ON_FAILED_MARKED_STUCK_OFF = "startup_ensure_on_failed_marked_stuck_off"
+    STARTUP_ENSURE_ON_FAILED_ROUTER_ALIVE = "startup_ensure_on_failed_router_alive"
+    STARTUP_RESTORED_STUCK_OFF_NOTIFYING = "startup_restored_stuck_off_notifying"
     STUCK_OFF_RECOVERY_SKIPPED_DUE_TO_STOP = "stuck_off_recovery_skipped_due_to_stop"
     DISCORD_NOTIFY_FAILED = "discord_notify_failed"
     MISSKEY_NOTIFY_FAILED = "misskey_notify_failed"
@@ -91,8 +98,12 @@ EVENT_META: Dict[str, Dict[str, str]] = {
     EventName.UPSTREAM_STATE_INDETERMINATE_ROUTER_DOWN.value:           {"label": "外部状態保留（ルーター無応答）", "badge": "badge-gray",   "cli_style": "gray"},
     EventName.ROUTER_UP_BUT_UPSTREAM_DOWN_CANCELLING_POWER_CYCLE.value: {"label": "ルーター復帰・外部不通で中止",   "badge": "badge-gray",   "cli_style": "gray"},
     EventName.HOST_LINK_DOWN_CANCELLING_UPSTREAM_POWER_CYCLE.value:     {"label": "ホストNIC断のため再起動中止",    "badge": "badge-gray",   "cli_style": "gray"},
+    EventName.HOST_LINK_DOWN_CANCELLING_POWER_CYCLE.value:              {"label": "ホストNIC断のため電源操作中止",  "badge": "badge-gray",   "cli_style": "gray"},
+    EventName.HOST_LINK_DOWN_SKIPPING_ROUTER_FAILURE.value:             {"label": "ホストNIC断のため異常判定見送り","badge": "badge-gray",   "cli_style": "gray"},
     EventName.CONTRADICTORY_PING_IN_DOWN_SKIPPING_POWER_CYCLE.value:    {"label": "矛盾応答のため再起動スキップ",   "badge": "badge-orange", "cli_style": "yellow"},
     EventName.ROUTER_RECOVERED_FROM_DOWN_WITHOUT_POWER_CYCLE.value:     {"label": "再起動不要で自然回復",           "badge": "badge-green",  "cli_style": "green"},
+    EventName.PERSISTED_FAILED_STATE_SKIPPED.value:                     {"label": "永続化FAILED状態の復元見送り",   "badge": "badge-gray",   "cli_style": "gray"},
+    EventName.PING_PROBE_ERROR.value:                                   {"label": "ICMPプローブ実行エラー",         "badge": "badge-red",    "cli_style": "bold_red"},
     EventName.DAILY_STABILITY_REPORT.value:                             {"label": "日次安定レポート",               "badge": "badge-purple", "cli_style": "magenta"},
     EventName.DAILY_REPORT_ERROR.value:                                 {"label": "日次レポートエラー",             "badge": "badge-red",    "cli_style": "red"},
     EventName.REBOOT_SKIPPED_DUE_TO_LOCK.value:                         {"label": "再起動ロック中のためスキップ",   "badge": "badge-gray",   "cli_style": "gray"},
@@ -107,7 +118,10 @@ EVENT_META: Dict[str, Dict[str, str]] = {
     EventName.RELAY_STUCK_OFF_DETECTED.value:                           {"label": "電源OFF放置検知",                "badge": "badge-red",    "cli_style": "bold_red"},
     EventName.RELAY_STUCK_OFF_RECOVERY_FAILED.value:                    {"label": "電源OFF放置復旧失敗",            "badge": "badge-red",    "cli_style": "bold_red"},
     EventName.RELAY_STUCK_OFF_RECOVERED.value:                          {"label": "電源OFF放置から復旧",            "badge": "badge-green",  "cli_style": "bold_green"},
+    EventName.RELAY_STUCK_OFF_CLEARED_BY_ROUTER_PING.value:             {"label": "ルーター応答によりOFF放置解除",  "badge": "badge-green",  "cli_style": "green"},
     EventName.STARTUP_ENSURE_ON_FAILED_MARKED_STUCK_OFF.value:          {"label": "起動時ON確認失敗・OFF放置",      "badge": "badge-red",    "cli_style": "bold_red"},
+    EventName.STARTUP_ENSURE_ON_FAILED_ROUTER_ALIVE.value:              {"label": "起動時HA接続失敗（ルーター正常）","badge": "badge-orange", "cli_style": "yellow"},
+    EventName.STARTUP_RESTORED_STUCK_OFF_NOTIFYING.value:               {"label": "起動時OFF放置状態を再通知",      "badge": "badge-red",    "cli_style": "bold_red"},
     EventName.STUCK_OFF_RECOVERY_SKIPPED_DUE_TO_STOP.value:             {"label": "停止中のためOFF放置復旧スキップ","badge": "badge-gray",   "cli_style": "gray"},
     EventName.DISCORD_NOTIFY_FAILED.value:                              {"label": "Discord通知失敗",                "badge": "badge-red",    "cli_style": "red"},
     EventName.MISSKEY_NOTIFY_FAILED.value:                              {"label": "Misskey通知失敗",                "badge": "badge-red",    "cli_style": "red"},

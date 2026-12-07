@@ -55,3 +55,34 @@ def test_event_name_includes_notify_and_phase2_phase3_events():
     assert EventName.RELAY_STUCK_OFF_RECOVERED == "relay_stuck_off_recovered"
     assert get_event_label("ping_cycle") == "定期監視"
     assert get_event_label("unknown_custom_event") == "unknown_custom_event"
+
+
+def test_all_logged_event_literals_are_registered_in_event_meta():
+    """ソースコード全体で log_event / self.log / self.logger に渡されるイベント文字列リテラルが
+    すべて EVENT_META に登録されていることを AST 走査で保証する。"""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    targets = [root / "main.py", *(root / "router_monitor").rglob("*.py")]
+    missing: set[str] = set()
+    for py_file in targets:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            func = node.func
+            is_event_call = (
+                isinstance(func, ast.Attribute)
+                and func.attr in ("log_event", "log", "logger")
+                and isinstance(func.value, ast.Name)
+                and func.value.id in ("jlog", "self")
+            )
+            if not is_event_call:
+                continue
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                if first.value not in EVENT_META:
+                    missing.add(f"{py_file.name}:{first.value}")
+
+    assert not missing, f"EVENT_META に未登録のイベントがあります: {sorted(missing)}"

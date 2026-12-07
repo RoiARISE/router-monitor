@@ -88,7 +88,7 @@ class MisskeyNotifier:
         api_token: str,
         timeout_seconds: int = 5,
         logger: Optional[EventLogger] = None,
-        default_visibility: str = "specified",
+        default_visibility: str = "home",
         session: Optional[requests.Session] = None,
     ) -> None:
         self.instance_url = instance_url.rstrip("/")

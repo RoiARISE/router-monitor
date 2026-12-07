@@ -32,7 +32,7 @@ home_assistant:
 notify:
   discord_enabled: true
   misskey_enabled: false
-  misskey_visibility: "specified"  # public / home / followers / specified
+  misskey_visibility: "home"  # public / home / followers / specified (specified は visibleUserIds 未指定のため非推奨)
   quiet_hours_enabled: true  # 夜間の睡眠を妨げないよう即時通知を抑制（朝にまとめて配信）
   quiet_hours_start: "23:00"
   quiet_hours_end: "07:00"

@@ -179,7 +179,7 @@ def test_ping_with_rtt_uses_double_dash_and_scaled_timeout():
     with patch("router_monitor.checkers.subprocess.run", return_value=_completed(0)) as mock_run:
         ping_with_rtt("1.1.1.1", timeout=2, count=3)
         cmd = mock_run.call_args[0][0]
-        assert cmd == ["ping", "-c", "3", "-W", "2", "--", "1.1.1.1"]
+        assert cmd == ["ping", "-n", "-c", "3", "-W", "2", "--", "1.1.1.1"]
         assert mock_run.call_args.kwargs["timeout"] >= 11
 
 

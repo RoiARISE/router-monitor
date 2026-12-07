@@ -204,6 +204,14 @@ def test_parse_ping_output_per_line_fallback():
 
     assert parse_ping_output("")["transmitted"] is None
     assert parse_ping_output(None)["transmitted"] is None  # type: ignore[arg-type]
+    # 不正な小数点文字列（1.2.3 等）でも ValueError でクラッシュしないこと
+    malformed = (
+        "1 packets transmitted, 1 received, 1.2.3% packet loss\n"
+        "rtt min/avg/max/mdev = 1.2.3/2.0/3.0/0.1 ms\n"
+        "64 bytes from 1.1.1.1: time=1.2.3 ms\n"
+    )
+    parsed_bad = parse_ping_output(malformed)
+    assert parsed_bad["rtt_avg_ms"] is None
 
 
 # --- ping_detailed ---
@@ -217,7 +225,7 @@ def test_ping_detailed_flags_and_interval_clamping():
     with patch("router_monitor.probes.icmp.subprocess.run", return_value=_completed(0, stdout)) as mock_run:
         res = ping_detailed("1.1.1.1", count=4, timeout=2, interval_ms=50, ip_version=4, probe_type="icmp_v4")
         cmd = mock_run.call_args[0][0]
-        assert cmd == ["ping", "-4", "-c", "4", "-W", "2", "-i", "0.2", "--", "1.1.1.1"]
+        assert cmd == ["ping", "-n", "-4", "-c", "4", "-W", "2", "-i", "0.2", "--", "1.1.1.1"]
         assert res.ok is True
         assert res.probe_type == "icmp_v4"
         assert res.latency_ms == 2.0
@@ -228,7 +236,7 @@ def test_ping_detailed_flags_and_interval_clamping():
     with patch("router_monitor.probes.icmp.subprocess.run", return_value=_completed(0, stdout)) as mock_run:
         ping_detailed("2606:4700:4700::1111", count=1, timeout=3, interval_ms=500, ip_version=6, probe_type="icmp_v6")
         cmd = mock_run.call_args[0][0]
-        assert cmd == ["ping", "-6", "-c", "1", "-W", "3", "--", "2606:4700:4700::1111"]
+        assert cmd == ["ping", "-n", "-6", "-c", "1", "-W", "3", "--", "2606:4700:4700::1111"]
 
 
 def test_ping_detailed_partial_loss_is_ok_true():

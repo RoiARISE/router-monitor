@@ -17,12 +17,20 @@ from router_monitor.probes.types import ProbeResult
 _log = logging.getLogger(__name__)
 
 _STATS_RE = re.compile(
-    r"(\d+)\s+packets\s+transmitted,\s+(\d+)\s+(?:packets\s+)?received,.*?([\d.]+)%\s+packet\s+loss"
+    r"(\d+)\s+packets\s+transmitted,\s+(\d+)\s+(?:packets\s+)?received,.*?(\d+(?:\.\d+)?)%\s+packet\s+loss"
 )
 _RTT_SUMMARY_RE = re.compile(
-    r"(?:rtt|round-trip)\s+min/avg/max/(?:mdev|stddev)\s*=\s*([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+)\s*ms"
+    r"(?:rtt|round-trip)\s+min/avg/max/(?:mdev|stddev)\s*=\s*"
+    r"(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)\s*ms"
 )
-_RTT_LINE_RE = re.compile(r"\btime[=<]\s*([\d.]+)\s*ms")
+_RTT_LINE_RE = re.compile(r"\btime[=<]\s*(\d+(?:\.\d+)?)\s*ms")
+
+
+def _safe_float(raw: str) -> Optional[float]:
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
 _HOST_RE = re.compile(r"^[A-Za-z0-9.:_-]+$")
 _MIN_INTERVAL_MS = 200
 
@@ -70,17 +78,17 @@ def parse_ping_output(output: str) -> Dict[str, Any]:
     if stats_match:
         result["transmitted"] = int(stats_match.group(1))
         result["received"] = int(stats_match.group(2))
-        result["loss_pct"] = float(stats_match.group(3))
+        result["loss_pct"] = _safe_float(stats_match.group(3))
 
     summary_match = _RTT_SUMMARY_RE.search(output)
     if summary_match:
-        result["rtt_min_ms"] = float(summary_match.group(1))
-        result["rtt_avg_ms"] = float(summary_match.group(2))
-        result["rtt_max_ms"] = float(summary_match.group(3))
-        result["jitter_ms"] = float(summary_match.group(4))
+        result["rtt_min_ms"] = _safe_float(summary_match.group(1))
+        result["rtt_avg_ms"] = _safe_float(summary_match.group(2))
+        result["rtt_max_ms"] = _safe_float(summary_match.group(3))
+        result["jitter_ms"] = _safe_float(summary_match.group(4))
         return result
 
-    vals = [float(v) for v in _RTT_LINE_RE.findall(output)]
+    vals = [v for raw in _RTT_LINE_RE.findall(output) if (v := _safe_float(raw)) is not None]
     if vals:
         result["rtt_min_ms"] = min(vals)
         result["rtt_avg_ms"] = round(sum(vals) / len(vals), 3)
@@ -142,7 +150,7 @@ def ping_detailed(
     clamped_interval_ms = max(_MIN_INTERVAL_MS, int(interval_ms))
     interval_sec = clamped_interval_ms / 1000.0
 
-    cmd = ["ping"]
+    cmd = ["ping", "-n"]
     if ip_version == 4:
         cmd.append("-4")
     elif ip_version == 6:

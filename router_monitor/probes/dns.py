@@ -112,6 +112,8 @@ def parse_dns_response(
         raise ValueError(f"DNS transaction ID mismatch: expected {expected_txid}, got {txid}")
     if (flags & 0x8000) == 0:
         raise ValueError("DNS packet is not a response (QR=0)")
+    if (flags & 0x0200) != 0:
+        raise ValueError("DNS response truncated (TC=1)")
     rcode = flags & 0x0F
     if rcode != 0:
         raise ValueError(f"DNS error RCODE={rcode}")

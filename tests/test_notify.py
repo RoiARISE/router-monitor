@@ -870,6 +870,41 @@ def test_discord_and_misskey_truncate_oversized_messages_and_flush_max_items():
     assert len(delivered_msgs) == 5
 
 
+def test_offline_pending_survives_long_outage_and_protects_force_items():
+    """1 時間超のオフライン保留でも TTL 失効せず配信され、上限超過時は force=True が保護されること。"""
+    from datetime import time as dtime
+
+    now = [100.0]
+    sent = []
+    delivered_cb = []
+
+    class DummyCh:
+        def send(self, msg):
+            sent.append(msg)
+            return True
+
+    n = Notifier(
+        [DummyCh()],
+        now_fn=lambda: dtime(10, 0, 0),
+        clock=lambda: now[0],
+        max_pending=3,
+        pending_ttl_seconds=3600.0,
+        pacing_seconds=0.0,
+    )
+    # 緊急/日次 (force=True) を先に積んだ後、通常通知 (force=False) を大量投入
+    n.send("CRITICAL", force=False, urgent=True, defer_if_offline=True, online=False, on_delivered=lambda: delivered_cb.append("ok"))
+    for i in range(5):
+        n.send(f"noise-{i}", defer_if_offline=True, online=False)
+
+    assert any("CRITICAL" in it.message for it in n._pending)
+
+    # 2 時間（7200 秒 > TTL 3600 秒）のオフライン後に復帰して flush -> TTL 失効せず配信される
+    now[0] += 7200.0
+    assert n.flush_pending() == 3
+    assert any("CRITICAL" in m for m in sent)
+    assert delivered_cb == ["ok"]
+
+
 
 
 

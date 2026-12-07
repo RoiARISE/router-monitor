@@ -326,3 +326,17 @@ def test_http_and_wan_ip_streaming_wall_clock_deadline():
         ip, err = fetch_wan_ip("https://api.ipify.org", ip_version=4, timeout=5.0)
         assert ip is None
         assert "timeout" in (err or "").lower()
+
+
+def test_parse_dns_response_rejects_truncated_tc_flag():
+    import struct
+
+    # QR=1 (0x8000) | TC=1 (0x0200) -> 0x8200
+    pkt = struct.pack("!HHHHHH", 0x1234, 0x8200, 0, 0, 0, 0)
+    with pytest.raises(ValueError, match="truncated"):
+        parse_dns_response(pkt, expected_txid=0x1234, expected_qtype=1)
+
+
+def test_parse_wan_ip_response_skips_invalid_ip_line_and_falls_back():
+    body = "ip=unknown\nip=203.0.113.42\n"
+    assert parse_wan_ip_response(body, 4) == "203.0.113.42"

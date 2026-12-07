@@ -38,7 +38,9 @@ def parse_wan_ip_response(body: str, ip_version: int) -> Optional[str]:
     for line in stripped.splitlines():
         line_s = line.strip()
         if line_s.startswith("ip="):
-            return _validate_ip(line_s[3:].strip(), ip_version)
+            parsed = _validate_ip(line_s[3:].strip(), ip_version)
+            if parsed is not None:
+                return parsed
 
     first_line = stripped.splitlines()[0].strip()
     return _validate_ip(first_line, ip_version)
