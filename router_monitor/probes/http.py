@@ -13,7 +13,6 @@ import requests
 from router_monitor.probes.types import ProbeResult
 
 _MAX_BODY_BYTES = 65536
-_MAX_REDIRECTS = 3
 
 
 def _now_timestamps() -> Tuple[float, str]:
@@ -52,14 +51,13 @@ def http_check(
         )
 
     session = requests.Session()
-    session.max_redirects = _MAX_REDIRECTS
     try:
         t0 = time.monotonic()
         deadline = t0 + timeout
         with session.get(
             url,
             timeout=timeout,
-            allow_redirects=True,
+            allow_redirects=False,
             stream=True,
         ) as resp:
             read_bytes = 0

@@ -1303,3 +1303,31 @@ def test_dashboard_head_request_and_503_broken_pipe_handling(tmp_path, monkeypat
         handler.server.server_close()
 
 
+def test_dashboard_server_connection_limit_rejects_before_spawning_thread(tmp_path):
+    from unittest.mock import MagicMock, patch
+
+    cfg = make_config(tmp_path)
+    srv = dashboard.DashboardServer(
+        ("127.0.0.1", 0),
+        dashboard.DashboardHandler,
+        cfg,
+        max_concurrent=1,
+        max_connections=1,
+    )
+    try:
+        # Exhaust connection slot to simulate Slowloris / idle keep-alive saturation
+        assert srv._connection_sem.acquire(blocking=False) is True
+        fake_req = MagicMock()
+        with (
+            patch.object(srv, "shutdown_request") as mock_shutdown,
+            patch("socketserver.ThreadingMixIn.process_request") as mock_spawn,
+        ):
+            srv.process_request(fake_req, ("127.0.0.1", 54321))
+            mock_shutdown.assert_called_once_with(fake_req)
+            mock_spawn.assert_not_called()
+        srv._connection_sem.release()
+    finally:
+        srv.server_close()
+
+
+

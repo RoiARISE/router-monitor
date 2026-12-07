@@ -111,22 +111,28 @@ def test_dns_query_mock_socket_v4_v6_and_timeout():
         def __init__(self, family, socktype):
             self.family = family
             self.timeout = None
+            self.connected_addr = None
             self.closed = False
 
         def settimeout(self, t):
             self.timeout = t
 
-        def sendto(self, data, addr):
-            sent_packets.append((self.family, data, addr))
-            self._last_query = data
+        def connect(self, addr):
+            self.connected_addr = addr
 
-        def recvfrom(self, bufsize):
+        def send(self, data):
+            assert self.connected_addr is not None
+            sent_packets.append((self.family, data, self.connected_addr))
+            self._last_query = data
+            return len(data)
+
+        def recv(self, bufsize):
             if addr_mode == "timeout":
                 raise socket.timeout("timed out")
             return _build_dns_response(
                 self._last_query,
                 answers=[(1, ipaddress.IPv4Address("1.2.3.4").packed)],
-            ), ("1.1.1.1", 53)
+            )
 
         def close(self):
             self.closed = True
@@ -182,8 +188,17 @@ def test_http_check_statuses_and_size_cap():
         assert res.ok is True
         assert res.target == "Google 204"
         assert res.status_code == 204
-        assert session.max_redirects == 3
+        assert session.get.call_args.kwargs["allow_redirects"] is False
         session.close.assert_called_once()
+
+    # 302 redirect is not followed (SSRF prevention)
+    session302 = MagicMock()
+    session302.get.return_value = _mock_http_response(302, [])
+    with patch("router_monitor.probes.http.requests.Session", return_value=session302):
+        res302 = http_check("https://example.com")
+        assert res302.ok is False
+        assert res302.status_code == 302
+        assert session302.get.call_args.kwargs["allow_redirects"] is False
 
     # 500 unexpected status
     session500 = MagicMock()
@@ -260,7 +275,12 @@ def test_fetch_wan_ip_and_check_wan_ips():
     with patch("router_monitor.probes.wan_ip.requests.Session", return_value=session_v4):
         ip, err = fetch_wan_ip("https://1.1.1.1/cdn-cgi/trace", ip_version=4)
         assert (ip, err) == ("198.51.100.42", None)
-        assert session_v4.max_redirects == 2
+        assert session_v4.get.call_args.kwargs["allow_redirects"] is False
+
+    # Plaintext http:// URL is rejected for WAN IP probe
+    ip_http, err_http = fetch_wan_ip("http://api.ipify.org", ip_version=4)
+    assert ip_http is None
+    assert "HTTPS" in (err_http or "")
 
     session_bad = MagicMock()
     session_bad.get.return_value = _mock_http_response(200, [b"not-an-ip"])

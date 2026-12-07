@@ -188,9 +188,10 @@ def dns_query(
     sock = socket.socket(family, socket.SOCK_DGRAM)
     try:
         sock.settimeout(timeout)
+        sock.connect(sockaddr)
         t0 = time.monotonic()
-        sock.sendto(query_pkt, sockaddr)
-        resp_data, _ = sock.recvfrom(4096)
+        sock.send(query_pkt)
+        resp_data = sock.recv(4096)
         latency_ms = round((time.monotonic() - t0) * 1000.0, 3)
         answers = parse_dns_response(resp_data, txid, expected_qtype)
         ok = len(answers) > 0

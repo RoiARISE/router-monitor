@@ -437,6 +437,7 @@ class DashboardServer(ThreadingHTTPServer):
         allowed_hosts: Optional[Set[str]] = None,
         allow_private_ip_literals: bool = False,
         max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+        max_connections: Optional[int] = None,
         cache_size: int = DEFAULT_CACHE_SIZE,
         service: Optional[DashboardService] = None,
     ) -> None:
@@ -455,6 +456,11 @@ class DashboardServer(ThreadingHTTPServer):
         self.auth_token = auth_token
         self.max_concurrent = max(1, max_concurrent)
         self._concurrency_sem = threading.BoundedSemaphore(self.max_concurrent)
+        default_max_conn = max(32, self.max_concurrent * 2)
+        self.max_connections = max(
+            1, default_max_conn if max_connections is None else max_connections
+        )
+        self._connection_sem = threading.BoundedSemaphore(self.max_connections)
 
         if allowed_hosts is None:
             bind_host = server_address[0] if server_address else "127.0.0.1"
@@ -477,6 +483,27 @@ class DashboardServer(ThreadingHTTPServer):
             self._static_fingerprints[route] = fp
 
         super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._connection_sem.acquire(blocking=False):
+            logger.warning(
+                "Connection limit reached (%d), rejecting connection from %s",
+                self.max_connections,
+                client_address[0] if client_address else "unknown",
+            )
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._connection_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_sem.release()
 
     @staticmethod
     def _stat_fingerprint(path: Path) -> Tuple[int, int]:

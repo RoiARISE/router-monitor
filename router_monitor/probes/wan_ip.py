@@ -11,7 +11,6 @@ from urllib.parse import urlparse
 import requests
 
 _MAX_BODY_BYTES = 4096
-_MAX_REDIRECTS = 2
 
 
 def _validate_ip(candidate: str, ip_version: int) -> Optional[str]:
@@ -57,17 +56,16 @@ def fetch_wan_ip(
     if not isinstance(url, str) or not url:
         return None, "invalid URL"
     parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return None, f"invalid URL: {url!r}"
+    if parsed.scheme != "https" or not parsed.netloc:
+        return None, f"invalid HTTPS URL: {url!r}"
 
     session = requests.Session()
-    session.max_redirects = _MAX_REDIRECTS
     try:
         deadline = time.monotonic() + timeout
         with session.get(
             url,
             timeout=timeout,
-            allow_redirects=True,
+            allow_redirects=False,
             stream=True,
         ) as resp:
             if resp.status_code != 200:
