@@ -124,3 +124,38 @@ def test_in_memory_size_tracking_reduces_stat_calls_and_handles_external_replace
     assert not (tmp_path / "events.jsonl.1").exists()
     assert jlog_small._tracked_sizes[events_path] == events_path.stat().st_size
 
+
+def test_file_lock_uses_nofollow_and_logs_warning_on_oserror(tmp_path, caplog):
+    import os
+
+    events_path = tmp_path / "events.jsonl"
+    reboots_path = tmp_path / "reboots.jsonl"
+    jlog = JsonlLogger(events_path, reboots_path)
+
+    captured_flags = []
+    real_open = os.open
+
+    def spy_open(path, flags, *args, **kwargs):
+        if str(path).endswith(".lock"):
+            captured_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    with patch("router_monitor.logging_utils.os.open", side_effect=spy_open):
+        jlog.log_event("ping_cycle")
+
+    if os.name == "posix" and hasattr(os, "O_NOFOLLOW"):
+        assert captured_flags
+        assert all(f & os.O_NOFOLLOW for f in captured_flags)
+
+    caplog.clear()
+    with (
+        patch("router_monitor.logging_utils.os.open", side_effect=PermissionError("lock denied")),
+        caplog.at_level(logging.WARNING, logger="router_monitor.logging_utils"),
+    ):
+        with jlog._file_lock(events_path):
+            pass
+
+    if os.name == "posix":
+        assert any("ファイルロックの取得に失敗" in r.message for r in caplog.records)
+
+

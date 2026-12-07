@@ -88,7 +88,7 @@ for cmd in python3 python; do
         if [ -n "$py_ver_info" ]; then
             read -r major minor micro <<< "$py_ver_info"
             if [[ "$major" =~ ^[0-9]+$ ]] && [[ "$minor" =~ ^[0-9]+$ ]]; then
-                if [ "$major" -gt 3 ] || { [ "$major" -eq 3 ] && [ "$minor" -ge 9 ]; }; then
+                if [ "$major" -gt 3 ] || { [ "$major" -eq 3 ] && [ "$minor" -ge 10 ]; }; then
                     PYTHON_CMD="$cmd"
                     ok "Python ${major}.${minor}.${micro} (${cmd}) が使用されます"
                     break
@@ -99,7 +99,7 @@ for cmd in python3 python; do
 done
 
 if [ -z "$PYTHON_CMD" ]; then
-    err "Python 3.9 以上が見つかりませんでした"
+    err "Python 3.10 以上が見つかりませんでした"
     info "インストール方法:"
     info "  Ubuntu/Debian: sudo apt install python3 python3-pip python3-venv"
     info "  macOS:         brew install python3"
@@ -108,34 +108,38 @@ if [ -z "$PYTHON_CMD" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# ステップ 2: 仮想環境の作成
+# ステップ 2 & 3: 仮想環境（.venv）の作成と依存パッケージのインストール
 # ---------------------------------------------------------------------------
-header "ステップ 2: 仮想環境（.venv）の作成"
+header "ステップ 2 & 3: 仮想環境（.venv）の作成・依存パッケージのインストール"
 
-if [ -f ".venv/bin/activate" ]; then
-    skip ".venv がすでに存在します（スキップ）"
+if command -v uv &>/dev/null && [ -f "uv.lock" ]; then
+    uv sync --frozen --no-dev
+    ok "uv.lock から依存パッケージを厳密同期しました（uv sync --frozen --no-dev）"
+    # shellcheck disable=SC1091
+    source .venv/bin/activate
+    ok "仮想環境を有効化しました"
 else
-    if [ -d ".venv" ]; then
-        warn "不完全な .venv を検出しました。再作成します..."
-        rm -rf .venv
+    if [ -f ".venv/bin/activate" ]; then
+        skip ".venv がすでに存在します（スキップ）"
+    else
+        if [ -d ".venv" ]; then
+            warn "不完全な .venv を検出しました。再作成します..."
+            rm -rf .venv
+        fi
+        "$PYTHON_CMD" -m venv .venv
+        ok ".venv を作成しました"
     fi
-    "$PYTHON_CMD" -m venv .venv
-    ok ".venv を作成しました"
+
+    # 仮想環境を有効化
+    # shellcheck disable=SC1091
+    source .venv/bin/activate
+    ok "仮想環境を有効化しました"
+
+    warn "uv が見つからないため requirements.txt からインストールします（ロックファイル検証には uv の利用を推奨）"
+    pip install --quiet --upgrade pip
+    pip install --quiet -r requirements.txt
+    ok "依存パッケージをインストールしました（requirements.txt）"
 fi
-
-# 仮想環境を有効化
-# shellcheck disable=SC1091
-source .venv/bin/activate
-ok "仮想環境を有効化しました"
-
-# ---------------------------------------------------------------------------
-# ステップ 3: 依存パッケージのインストール
-# ---------------------------------------------------------------------------
-header "ステップ 3: 依存パッケージのインストール"
-
-pip install --quiet --upgrade pip
-pip install --quiet -r requirements.txt
-ok "依存パッケージをインストールしました（requirements.txt）"
 
 # ---------------------------------------------------------------------------
 # ステップ 4: 設定ファイルのコピー

@@ -109,10 +109,12 @@ class JsonlLogger:
                 return
 
             lock_fd: Optional[int] = None
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
             try:
-                lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                lock_fd = os.open(lock_path, open_flags, 0o600)
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            except OSError:
+            except OSError as exc:
+                _log.warning("ファイルロックの取得に失敗しました (%s): %s", lock_path, exc)
                 if lock_fd is not None:
                     try:
                         os.close(lock_fd)

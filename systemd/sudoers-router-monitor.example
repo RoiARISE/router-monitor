@@ -16,6 +16,11 @@
 #
 #   2. 構文検証に失敗したまま `/etc/sudoers.d/` へ直接 `cp` しないでください。
 #      `visudo` が保存時に自動で構文チェックを行います。
+#   3. セキュリティ注意: `router-monitor.service` で `AmbientCapabilities=CAP_NET_RAW`
+#      を有効にしている場合、実行ユーザー（username）がスクリプトや `.venv` を書き換えられる
+#      構成では `systemctl restart` 経由で任意コードに `CAP_NET_RAW` を付与できます。
+#      併用時はコード/.venv を root 所有（読み取り専用）に分離するか、arping バイナリ単体への
+#      file capability (`setcap cap_net_raw+ep`) を利用してください。
 # =============================================================================
 
 username ALL=(root) NOPASSWD: /usr/bin/systemctl restart router-monitor.service, /usr/bin/systemctl restart router-monitor-dashboard.service, /usr/bin/systemctl restart router-monitor-dashboard-local.service, /usr/bin/systemctl restart router-monitor-public-push.service

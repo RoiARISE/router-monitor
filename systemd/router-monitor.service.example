@@ -25,6 +25,11 @@ Group=your_user
 
 # Needed for arping (ICMP/ARP raw sockets) without running as root.
 # Uncomment the two lines below only when config.yaml has `arp.enabled: true`.
+# SECURITY NOTE: sudoers で `systemctl restart router-monitor.service` を許可している場合、
+# AmbientCapabilities=CAP_NET_RAW を使うとスクリプト・.venv の所有者（your_user）が
+# 任意コードへ CAP_NET_RAW を付与可能になります。併用する場合はスクリプト/.venv を
+# root 所有（your_user は読み取り専用）に分離するか、arping バイナリ単体へ
+# `sudo setcap cap_net_raw+ep /usr/bin/arping` を付与してください。
 #AmbientCapabilities=CAP_NET_RAW
 #CapabilityBoundingSet=CAP_NET_RAW
 
@@ -33,6 +38,11 @@ UMask=0077
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
 
 ReadWritePaths=/path/to/router-monitor/data
 
