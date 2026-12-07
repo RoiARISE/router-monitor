@@ -37,6 +37,17 @@ DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BACKOFF_SECONDS = 2.0
 _LOCAL_HTTP_ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _BEARER_TOKEN_RE = re.compile(r"(?i)(Bearer\s+)[^\s'\"\\,;]+")
+_PLACEHOLDER_PUSH_TOKENS = frozenset(
+    {
+        "change-me-to-a-long-random-token",
+        "change-me",
+        "changeme",
+        "your-token",
+        "your-secret-token",
+        "your_token",
+    }
+)
+_MIN_PUSH_TOKEN_LENGTH = 8
 
 _log = logging.getLogger("publish_public_status")
 
@@ -116,6 +127,15 @@ def load_push_settings(
             )
         if not token:
             raise ValueError("PUBLIC_STATUS_PUSH_TOKEN が設定されていません")
+        if token.lower() in _PLACEHOLDER_PUSH_TOKENS:
+            raise ValueError(
+                "PUBLIC_STATUS_PUSH_TOKEN がテンプレート（ダミー値）のままです。"
+                "openssl rand -hex 32 等で生成したランダムなトークンへ変更してください。"
+            )
+        if len(token) < _MIN_PUSH_TOKEN_LENGTH:
+            raise ValueError(
+                f"PUBLIC_STATUS_PUSH_TOKEN が短すぎます（{_MIN_PUSH_TOKEN_LENGTH} 文字以上にしてください）"
+            )
 
     return url, token, interval
 

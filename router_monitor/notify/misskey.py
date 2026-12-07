@@ -129,12 +129,16 @@ class MisskeyNotifier:
         self.last_retry_after = None
         vis = visibility if visibility is not None else self.default_visibility
         url = f"{self.instance_url}/api/notes/create"
+        text_body = message
+        if len(text_body) > 3000:
+            suffix = "\n...(省略)"
+            text_body = text_body[: 3000 - len(suffix)] + suffix
         try:
             resp = self._session.post(
                 url,
                 json={
                     "i": self.api_token,
-                    "text": message,
+                    "text": text_body,
                     "visibility": vis,
                 },
                 timeout=(min(3, self.timeout), self.timeout),

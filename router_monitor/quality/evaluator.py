@@ -352,7 +352,17 @@ class QualityEvaluator:
             else:
                 self._safe_notify(msg)
 
-        for ev in self._eval_rules(results):
+        evals = self._eval_rules(results)
+        # IPv4/IPv6 片系のみ不通が同時発火している場合は、より具体的な ipv*_only_down に通知を集約する
+        eval_by_kind = {ev.kind: ev for ev in evals}
+        suppress_generic_v4 = bool(
+            eval_by_kind.get("ipv4_only_down") and eval_by_kind["ipv4_only_down"].bad
+        )
+        suppress_generic_v6 = bool(
+            eval_by_kind.get("ipv6_only_down") and eval_by_kind["ipv6_only_down"].bad
+        )
+
+        for ev in evals:
             st = self._states[ev.kind]
             st.target = ev.target
             if ev.bad:
@@ -376,8 +386,13 @@ class QualityEvaluator:
                             peak_value=st.peak_value,
                             summary=ev.summary,
                         )
-                        label = _RULE_LABELS.get(ev.kind, ev.kind)
-                        _emit_or_defer(f"⚠️ 回線品質悪化 ({label}): {ev.summary}")
+                        skip_dup_notify = (
+                            (ev.kind == "external_v4_quality" and suppress_generic_v4)
+                            or (ev.kind == "external_v6_quality" and suppress_generic_v6)
+                        )
+                        if not skip_dup_notify:
+                            label = _RULE_LABELS.get(ev.kind, ev.kind)
+                            _emit_or_defer(f"⚠️ 回線品質悪化 ({label}): {ev.summary}")
                 elif (
                     ev.metric is not None
                     and st.peak_value is not None

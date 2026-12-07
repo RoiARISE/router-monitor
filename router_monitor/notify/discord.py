@@ -21,6 +21,7 @@ from router_monitor.logging_utils import EventLogger, noop_event_logger
 _DISCORD_WEBHOOK_PATH_RE = re.compile(r"/api/webhooks/[^/\s'\"]+/[^/\s'\"]+")
 _MAX_BODY_PREVIEW = 200
 MAX_RETRY_AFTER_SECONDS: float = 300.0
+MAX_DISCORD_MESSAGE_LENGTH: int = 2000
 
 
 def _sanitize_text(text: str, webhook_url: str) -> str:
@@ -144,10 +145,14 @@ class DiscordNotifier:
         """
         self.last_permanent_error = False
         self.last_retry_after = None
+        content = message
+        if len(content) > MAX_DISCORD_MESSAGE_LENGTH:
+            suffix = "\n...(省略)"
+            content = content[: MAX_DISCORD_MESSAGE_LENGTH - len(suffix)] + suffix
         try:
             resp = self._session.post(
                 self.webhook_url,
-                json={"content": message},
+                json={"content": content},
                 timeout=(min(3, self.timeout), self.timeout),
                 allow_redirects=False,
             )

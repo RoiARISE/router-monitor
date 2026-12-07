@@ -835,6 +835,42 @@ def test_notifier_thread_safe_send_and_flush_no_lost_pending():
     assert len(sent_messages) == 10
 
 
+def test_discord_and_misskey_truncate_oversized_messages_and_flush_max_items():
+    from datetime import time as dtime
+
+    discord = DiscordNotifier("https://discord.com/api/webhooks/111/secret")
+    misskey = MisskeyNotifier("https://misskey.example", "token123456")
+
+    with patch.object(discord._session, "post", return_value=_resp(204)) as mock_d:
+        assert discord.send("A" * 2500) is True
+        sent_d = mock_d.call_args.kwargs["json"]["content"]
+        assert len(sent_d) <= 2000
+        assert sent_d.endswith("...(省略)")
+
+    with patch.object(misskey._session, "post", return_value=_resp(200)) as mock_m:
+        assert misskey.send("B" * 3500) is True
+        sent_m = mock_m.call_args.kwargs["json"]["text"]
+        assert len(sent_m) <= 3000
+        assert sent_m.endswith("...(省略)")
+
+    delivered_msgs = []
+
+    class DummyCh:
+        def send(self, msg):
+            delivered_msgs.append(msg)
+            return True
+
+    n = Notifier([DummyCh()], now_fn=lambda: dtime(10, 0, 0), clock=lambda: 100.0, pacing_seconds=0.0)
+    for i in range(5):
+        n.send(f"m{i}", defer_if_offline=True, online=False)
+    assert n.flush_pending(max_items=2) == 2
+    assert len(delivered_msgs) == 2
+    assert len(n._pending) == 3
+    assert n.flush_pending(max_items=5) == 3
+    assert len(delivered_msgs) == 5
+
+
+
 
 
 

@@ -307,3 +307,14 @@ def test_sqlite_store_reentrant_transaction_uses_savepoint(tmp_path):
         rows = store.get_latest_samples()
         assert [r["target"] for r in rows] == ["1.1.1.1"]
 
+
+def test_sqlite_store_resolve_stale_open_incidents(tmp_path):
+    db_path = tmp_path / "inc.db"
+    with SqliteStore(db_path) as store:
+        store.open_incident(kind="dns_ext_fail", target="1.1.1.1", severity="warn", started_at=1000.0, summary="slow")
+        assert len(store.get_open_incidents()) == 1
+        closed = store.resolve_stale_open_incidents(resolved_at=2000.0)
+        assert closed == 1
+        assert store.get_open_incidents() == []
+
+

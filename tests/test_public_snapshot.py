@@ -293,6 +293,9 @@ def test_assert_snapshot_sanitized_detects_leaks(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="restricted IPv[46]"):
             assert_snapshot_sanitized(bad)
 
+    # 4b. Short HA hostnames like "router" / "monitor" / "status" must NOT false-positive on JSON keys
+    assert_snapshot_sanitized(base, forbidden_values=["router", "monitor", "status"])
+
     # 5. Size cap (> 240 KB)
     bad = json.loads(json.dumps(base))
     bad["status"]["stability_label"] = "x" * (MAX_SNAPSHOT_BYTES + 100)
@@ -353,6 +356,24 @@ def test_load_push_settings_validation() -> None:
             {
                 "PUBLIC_STATUS_PUSH_URL": "http://status.example.com/api/internal/snapshot",
                 "PUBLIC_STATUS_PUSH_TOKEN": "secret-token",
+            },
+            require_push_credentials=True,
+        )
+
+    # テンプレート／極短トークンは拒否
+    with pytest.raises(ValueError, match="テンプレート"):
+        pub.load_push_settings(
+            {
+                "PUBLIC_STATUS_PUSH_URL": "https://status.example.com/api/internal/snapshot",
+                "PUBLIC_STATUS_PUSH_TOKEN": "change-me-to-a-long-random-token",
+            },
+            require_push_credentials=True,
+        )
+    with pytest.raises(ValueError, match="短すぎます"):
+        pub.load_push_settings(
+            {
+                "PUBLIC_STATUS_PUSH_URL": "https://status.example.com/api/internal/snapshot",
+                "PUBLIC_STATUS_PUSH_TOKEN": "short",
             },
             require_push_credentials=True,
         )

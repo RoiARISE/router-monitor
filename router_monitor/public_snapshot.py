@@ -325,6 +325,18 @@ def collect_forbidden_values(config: Config) -> List[str]:
     return sorted(values)
 
 
+def _walk_collect_string_values(obj: Any, out: List[str]) -> None:
+    """スナップショット内のリーフ文字列値のみを再帰的に収集する（JSON キー名は除外）。"""
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _walk_collect_string_values(v, out)
+    elif isinstance(obj, list):
+        for item in obj:
+            _walk_collect_string_values(item, out)
+
+
 def _walk_check_forbidden_keys(obj: Any, path: str = "$") -> None:
     if isinstance(obj, dict):
         for k, v in obj.items():
@@ -365,15 +377,25 @@ def assert_snapshot_sanitized(
         )
 
     if forbidden_values:
-        serialized_lower = serialized.lower()
+        leaf_strings: List[str] = []
+        _walk_collect_string_values(snapshot, leaf_strings)
+        leaf_strings_lower = [s.lower() for s in leaf_strings]
         for raw_val in forbidden_values:
             if not isinstance(raw_val, str):
                 continue
             val = raw_val.strip()
             if not val:
                 continue
-            if val.lower() in serialized_lower:
-                raise ValueError("forbidden value detected in serialized snapshot")
+            val_lower = val.lower()
+            # 短い単純単語（例: HA ホスト名 "router" / "monitor" / "status"）は完全一致のみ検査し、
+            # JSON キーや固定ラベルへの誤爆を防ぐ。トークン・URL・IP・ドット付きホスト名は部分一致で厳格拒否。
+            is_short_word = len(val_lower) < 8 and not any(ch in val_lower for ch in (".", ":", "/", "@"))
+            if is_short_word:
+                if any(s == val_lower for s in leaf_strings_lower):
+                    raise ValueError("forbidden value detected in serialized snapshot")
+            else:
+                if any(val_lower in s for s in leaf_strings_lower):
+                    raise ValueError("forbidden value detected in serialized snapshot")
 
     # Worker 側と方針を統一し、公開スナップショットにはプライベート・グローバル問わず IP リテラル全般を許可しない
     for match in _IPV4_CANDIDATE_RE.finditer(serialized):

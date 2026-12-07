@@ -294,7 +294,7 @@ class Notifier:
                     self._enqueue_pending(channel, message, force=bypass_quiet)
             return any_succeeded
 
-    def flush_pending(self) -> int:
+    def flush_pending(self, *, max_items: Optional[int] = None) -> int:
         """送信失敗・夜間保留中の通知を再送する。成功した件数を返す。"""
         with self._lock:
             if not self._pending:
@@ -307,6 +307,7 @@ class Notifier:
             failed_channel_ids: set = set()
             sent_count_by_channel: Dict[int, int] = {}
             delivered = 0
+            attempted = 0
             dropped_expired = 0
             dropped_max_attempts = 0
 
@@ -330,6 +331,10 @@ class Notifier:
                     dropped_expired += 1
                     continue
 
+                if max_items is not None and attempted >= max_items:
+                    still_pending.append(item)
+                    continue
+
                 ch_id = id(item.channel)
                 if ch_id in failed_channel_ids or self._is_channel_blocked(item.channel, self.clock()):
                     still_pending.append(item)
@@ -338,6 +343,7 @@ class Notifier:
                 if sent_count_by_channel.get(ch_id, 0) >= 1 and self.pacing_seconds > 0:
                     self.sleep_fn(self.pacing_seconds)
 
+                attempted += 1
                 payload = _format_pending_message(item.message, item.created_wall_time)
                 try:
                     result = item.channel.send(payload)

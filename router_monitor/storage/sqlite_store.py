@@ -334,6 +334,29 @@ class SqliteStore:
     def get_open_incidents(self) -> List[Dict[str, Any]]:
         return self._query("SELECT * FROM incidents WHERE resolved_at IS NULL ORDER BY started_at DESC, id DESC")
 
+    def resolve_stale_open_incidents(
+        self,
+        *,
+        summary: str = "監視プロセス再起動によりクローズ",
+        resolved_at: Optional[float] = None,
+    ) -> int:
+        """前回プロセスから残留した未解決インシデントを一括クローズして件数を返す。"""
+        import time
+
+        ts = time.time() if resolved_at is None else float(resolved_at)
+
+        def run() -> int:
+            cur = self._conn.execute(
+                "UPDATE incidents SET resolved_at=?, resolved_at_iso=?, "
+                "summary=CASE WHEN summary IS NULL OR summary='' THEN ? "
+                "ELSE summary || ' / ' || ? END "
+                "WHERE resolved_at IS NULL",
+                (ts, iso_from_ts(ts), summary, summary),
+            )
+            return int(cur.rowcount)
+
+        return self._transaction(run)
+
     def get_incidents(self, limit: int = 50) -> List[Dict[str, Any]]:
         return self._query("SELECT * FROM incidents ORDER BY started_at DESC, id DESC LIMIT ?", (limit,))
 

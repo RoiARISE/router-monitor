@@ -605,10 +605,14 @@ def format_daily_stability_message(
 
     wan_changes = quality_stats.get("wan_ip_changes") or []
     if wan_changes:
+        max_listed = 5
         change_strs = [
             f"IPv{c['ip_version']} {c['previous_ip']}→{c['ip_address']}"
-            for c in wan_changes
+            for c in wan_changes[:max_listed]
         ]
-        lines.append("WAN IP変更: " + ", ".join(change_strs))
+        summary_line = "WAN IP変更: " + ", ".join(change_strs)
+        if len(wan_changes) > max_listed:
+            summary_line += f" ほか {len(wan_changes) - max_listed} 件"
+        lines.append(summary_line)
 
     return "\n".join(lines)
