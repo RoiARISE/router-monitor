@@ -357,6 +357,26 @@ describe("router-monitor-public-status worker", () => {
     expect(updatedRes.status).toBe(200);
     const updatedBody = await updatedRes.json<{ status: { monitor_state: string } }>();
     expect(updatedBody.status.monitor_state).toBe("degraded");
+
+    // Recompute freshness even on edge cache hit (no frozen stale: false)
+    const twentyMinutesAgo = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+    await caches.default.put(
+      "https://status-3.5mbps.net/api/public/status",
+      new Response(JSON.stringify(makeValidSnapshot({ push_interval_seconds: 180 })), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "public, max-age=60",
+          "X-Snapshot-Received-At": twentyMinutesAgo,
+        },
+      })
+    );
+    await env.STATUS_KV.delete("snapshot:latest");
+    const recomputedRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status");
+    expect(recomputedRes.status).toBe(200);
+    const recomputedBody = await recomputedRes.json<{ stale: boolean; age_seconds: number }>();
+    expect(recomputedBody.stale).toBe(true);
+    expect(recomputedBody.age_seconds).toBeGreaterThanOrEqual(1190);
   });
 
   it("serves static HTML with security headers on /", async () => {

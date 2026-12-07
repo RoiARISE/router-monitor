@@ -97,6 +97,15 @@ _IPV6_CANDIDATE_RE = re.compile(
 )
 
 
+def _is_valid_ip_literal(raw_ip: str) -> bool:
+    """有効な IPv4 または IPv6 リテラル文字列であれば True を返す。"""
+    try:
+        ipaddress.ip_address(raw_ip)
+        return True
+    except ValueError:
+        return False
+
+
 def _is_restricted_ip(raw_ip: str) -> bool:
     """RFC1918 / CGNAT / link-local / ULA / loopback / unspecified / IPv4-mapped に該当するか判定する。"""
     try:
@@ -355,16 +364,6 @@ def assert_snapshot_sanitized(
             f"snapshot exceeds max size: {len(payload_bytes)} > {max_bytes} bytes"
         )
 
-    for match in _IPV4_CANDIDATE_RE.finditer(serialized):
-        candidate = match.group(0)
-        if _is_restricted_ip(candidate):
-            raise ValueError(f"restricted IPv4 literal detected in snapshot: {candidate}")
-
-    for match in _IPV6_CANDIDATE_RE.finditer(serialized):
-        candidate = match.group(0)
-        if _is_restricted_ip(candidate):
-            raise ValueError(f"restricted IPv6 literal detected in snapshot: {candidate}")
-
     if forbidden_values:
         serialized_lower = serialized.lower()
         for raw_val in forbidden_values:
@@ -375,6 +374,17 @@ def assert_snapshot_sanitized(
                 continue
             if val.lower() in serialized_lower:
                 raise ValueError("forbidden value detected in serialized snapshot")
+
+    # Worker 側と方針を統一し、公開スナップショットにはプライベート・グローバル問わず IP リテラル全般を許可しない
+    for match in _IPV4_CANDIDATE_RE.finditer(serialized):
+        candidate = match.group(0)
+        if _is_valid_ip_literal(candidate):
+            raise ValueError(f"restricted IPv4 literal detected in snapshot: {candidate}")
+
+    for match in _IPV6_CANDIDATE_RE.finditer(serialized):
+        candidate = match.group(0)
+        if _is_valid_ip_literal(candidate):
+            raise ValueError(f"restricted IPv6 literal detected in snapshot: {candidate}")
 
 
 def build_public_snapshot(

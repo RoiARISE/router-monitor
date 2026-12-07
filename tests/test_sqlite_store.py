@@ -282,3 +282,28 @@ def test_sql_aggregation_query_helpers(store):
     pts = store.query_probe_samples_bucketed("icmp_v4", BASE + 3600, BASE + 3600 + 600 * 60, max_points=50)
     assert 1 < len(pts) <= 50
     assert {"ts", "ts_iso", "latency_ms", "loss_pct", "jitter_ms", "ok"} <= set(pts[0].keys())
+
+
+def test_sqlite_store_reentrant_transaction_uses_savepoint(tmp_path):
+    db_path = tmp_path / "nested.db"
+    with SqliteStore(db_path) as store:
+        def _outer():
+            store.insert_probe_samples(
+                [{"ts": 1000.0, "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": 1, "latency_ms": 5.0}]
+            )
+            # 内側トランザクションのロールバックが外側コミットを壊さないこと
+            try:
+                def _inner_fail():
+                    store.insert_probe_samples(
+                        [{"ts": 1001.0, "probe_type": "icmp_v4", "target": "8.8.8.8", "ok": 1, "latency_ms": 6.0}]
+                    )
+                    raise RuntimeError("inner rollback")
+
+                store._transaction(_inner_fail)
+            except RuntimeError:
+                pass
+
+        store._transaction(_outer)
+        rows = store.get_latest_samples()
+        assert [r["target"] for r in rows] == ["1.1.1.1"]
+

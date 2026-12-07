@@ -126,6 +126,7 @@ class SqliteStore:
         self.read_only = read_only
         self._lock = threading.RLock()
         self._closed = False
+        self._tx_depth = 0
         if read_only:
             uri = "file:" + quote(str(self.path.absolute())) + "?mode=ro"
             self._conn = sqlite3.connect(
@@ -239,13 +240,39 @@ class SqliteStore:
     def _transaction(self, fn: Any) -> Any:
         self._write()
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            if self._tx_depth == 0:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._tx_depth = 1
+                try:
+                    result = fn()
+                except BaseException:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    finally:
+                        self._tx_depth = 0
+                    raise
+                try:
+                    self._conn.execute("COMMIT")
+                finally:
+                    self._tx_depth = 0
+                return result
+
+            sp_name = f"rm_sp_{self._tx_depth}"
+            self._conn.execute(f"SAVEPOINT {sp_name}")
+            self._tx_depth += 1
             try:
                 result = fn()
             except BaseException:
-                self._conn.execute("ROLLBACK")
+                try:
+                    self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                finally:
+                    self._tx_depth -= 1
                 raise
-            self._conn.execute("COMMIT")
+            try:
+                self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            finally:
+                self._tx_depth -= 1
             return result
 
     def insert_probe_samples(self, samples: Iterable[Any]) -> int:

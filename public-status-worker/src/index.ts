@@ -393,6 +393,74 @@ async function handlePutSnapshot(
   );
 }
 
+const CACHE_RECEIVED_AT_HEADER = "X-Snapshot-Received-At";
+
+async function renderPublicStatusResponse(
+  raw: string,
+  receivedAt: string | null,
+  request: Request,
+  method: string
+): Promise<Response> {
+  let snapshot: PublicSnapshot;
+  try {
+    snapshot = JSON.parse(raw) as PublicSnapshot;
+  } catch (err) {
+    logError("corrupt snapshot in KV", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return jsonResponse(
+      {
+        available: false,
+        stale: true,
+        error: "status snapshot unavailable",
+      },
+      503,
+      { "Cache-Control": "no-store" },
+      method
+    );
+  }
+
+  const nowMs = Date.now();
+  const validReceivedAt =
+    receivedAt !== null && !Number.isNaN(Date.parse(receivedAt)) ? receivedAt : null;
+  const referenceMs =
+    validReceivedAt !== null ? Date.parse(validReceivedAt) : Date.parse(snapshot.generated_at);
+  const ageSeconds = Number.isFinite(referenceMs)
+    ? Math.max(0, Math.round((nowMs - referenceMs) / 1000))
+    : 0;
+  const staleThreshold = Math.max(300, snapshot.push_interval_seconds * 3);
+  const stale = ageSeconds > staleThreshold;
+
+  const etag = `"${(await sha256Hex(`${raw}:${validReceivedAt ?? ""}:${stale ? "1" : "0"}`)).slice(0, 16)}"`;
+  const cacheHeaders: Record<string, string> = {
+    ETag: etag,
+    "Cache-Control": "public, max-age=60, stale-while-revalidate=120",
+  };
+
+  if (matchesIfNoneMatch(request.headers.get("If-None-Match"), etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ...SECURITY_HEADERS,
+        ...cacheHeaders,
+      },
+    });
+  }
+
+  return jsonResponse(
+    {
+      ...snapshot,
+      ...(validReceivedAt !== null ? { received_at: validReceivedAt } : {}),
+      server_time: new Date(nowMs).toISOString(),
+      age_seconds: ageSeconds,
+      stale,
+    },
+    200,
+    cacheHeaders,
+    method
+  );
+}
+
 async function handleGetPublicStatus(
   request: Request,
   env: Env,
@@ -405,24 +473,9 @@ async function handleGetPublicStatus(
   if (edgeCache) {
     const cached = await edgeCache.match(cacheKey);
     if (cached) {
-      const cachedEtag = cached.headers.get("ETag");
-      if (cachedEtag && matchesIfNoneMatch(request.headers.get("If-None-Match"), cachedEtag)) {
-        return new Response(null, {
-          status: 304,
-          headers: {
-            ...SECURITY_HEADERS,
-            ETag: cachedEtag,
-            "Cache-Control": cached.headers.get("Cache-Control") ?? "public, max-age=60, stale-while-revalidate=120",
-          },
-        });
-      }
-      if (method === "HEAD") {
-        return new Response(null, {
-          status: cached.status,
-          headers: cached.headers,
-        });
-      }
-      return cached;
+      const cachedRaw = await cached.text();
+      const cachedReceivedAt = cached.headers.get(CACHE_RECEIVED_AT_HEADER);
+      return await renderPublicStatusResponse(cachedRaw, cachedReceivedAt, request, method);
     }
   }
 
@@ -444,78 +497,26 @@ async function handleGetPublicStatus(
     );
   }
 
-  let snapshot: PublicSnapshot;
-  try {
-    snapshot = JSON.parse(raw) as PublicSnapshot;
-  } catch (err) {
-    logError("corrupt snapshot in KV", {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return jsonResponse(
-      {
-        available: false,
-        stale: true,
-        error: "status snapshot unavailable",
-      },
-      503,
-      { "Cache-Control": "no-store" },
-      method
-    );
-  }
-
-  const nowMs = Date.now();
   const receivedAt =
     typeof metadata?.received_at === "string" && !Number.isNaN(Date.parse(metadata.received_at))
       ? metadata.received_at
       : null;
-  const referenceMs = receivedAt !== null ? Date.parse(receivedAt) : Date.parse(snapshot.generated_at);
-  const ageSeconds = Number.isFinite(referenceMs)
-    ? Math.max(0, Math.round((nowMs - referenceMs) / 1000))
-    : 0;
-  const staleThreshold = Math.max(300, snapshot.push_interval_seconds * 3);
-  const stale = ageSeconds > staleThreshold;
 
-  const etag = `"${(await sha256Hex(`${raw}:${receivedAt ?? ""}:${stale ? "1" : "0"}`)).slice(0, 16)}"`;
-  const cacheHeaders: Record<string, string> = {
-    ETag: etag,
-    "Cache-Control": "public, max-age=60, stale-while-revalidate=120",
-  };
-
-  const fullResponse = jsonResponse(
-    {
-      ...snapshot,
-      ...(receivedAt !== null ? { received_at: receivedAt } : {}),
-      server_time: new Date(nowMs).toISOString(),
-      age_seconds: ageSeconds,
-      stale,
-    },
-    200,
-    cacheHeaders,
-    "GET"
-  );
-
-  if (edgeCache) {
-    ctx.waitUntil(edgeCache.put(cacheKey, fullResponse.clone()));
+  const response = await renderPublicStatusResponse(raw, receivedAt, request, method);
+  if (edgeCache && (response.status === 200 || response.status === 304)) {
+    const cacheEntryHeaders: Record<string, string> = {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": `public, max-age=${KV_CACHE_TTL_SECONDS}`,
+    };
+    if (receivedAt !== null) {
+      cacheEntryHeaders[CACHE_RECEIVED_AT_HEADER] = receivedAt;
+    }
+    ctx.waitUntil(
+      edgeCache.put(cacheKey, new Response(raw, { status: 200, headers: cacheEntryHeaders }))
+    );
   }
 
-  if (matchesIfNoneMatch(request.headers.get("If-None-Match"), etag)) {
-    return new Response(null, {
-      status: 304,
-      headers: {
-        ...SECURITY_HEADERS,
-        ...cacheHeaders,
-      },
-    });
-  }
-
-  if (method === "HEAD") {
-    return new Response(null, {
-      status: 200,
-      headers: fullResponse.headers,
-    });
-  }
-
-  return fullResponse;
+  return response;
 }
 
 async function handleAssetRequest(request: Request, env: Env): Promise<Response> {

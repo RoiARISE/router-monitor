@@ -318,3 +318,18 @@ def test_check_env_warns_when_power_cycle_worst_case_exceeds_timeout_stop(tmp_pa
     assert code == 1
     assert any("TimeoutStopSec" in r.msg for r in checker.results if r.level == "warn")
 
+
+def test_check_env_warns_on_zero_log_rotation_settings(tmp_path):
+    no_rotate_yaml = VALID_YAML + "  events_max_bytes: 0\n"
+    cfg_p, env_p = _prepare(tmp_path, yaml_text=no_rotate_yaml)
+    c1 = EnvChecker()
+    assert c1.run(cfg_p, env_p) == 1
+    assert any("events_max_bytes" in r.msg for r in c1.results if r.level == "warn")
+
+    zero_backup_yaml = VALID_YAML + "  events_max_bytes: 1048576\n  events_backup_count: 0\n"
+    cfg_p2, env_p2 = _prepare(tmp_path, yaml_text=zero_backup_yaml)
+    c2 = EnvChecker()
+    assert c2.run(cfg_p2, env_p2) == 1
+    assert any("events_backup_count" in r.msg for r in c2.results if r.level == "warn")
+
+

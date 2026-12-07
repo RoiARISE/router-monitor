@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from router_monitor.config import load_config
+from router_monitor.config import Config, load_config
 from router_monitor.dashboard_service import DashboardService
 from router_monitor.public_snapshot import (
     DEFAULT_PUSH_INTERVAL_SECONDS,
@@ -191,20 +191,21 @@ def build_and_serialize_snapshot(
     config_path: str,
     *,
     push_interval_seconds: int,
+    config: Optional[Config] = None,
     service: Optional[DashboardService] = None,
     extra_forbidden_values: Optional[list[str]] = None,
 ) -> Tuple[Dict[str, Any], bytes]:
     """設定を読み込み、公開スナップショットを構築・検証して JSON バイト列を返す。"""
-    config = load_config(config_path, "/dev/null", require_secrets=False)
-    svc = service or DashboardService(config)
+    cfg = config if config is not None else load_config(config_path, "/dev/null", require_secrets=False)
+    svc = service or DashboardService(cfg)
     snapshot = build_public_snapshot(
-        config,
+        cfg,
         service=svc,
         push_interval_seconds=push_interval_seconds,
         sanitize=False,
     )
 
-    forbidden = collect_forbidden_values(config)
+    forbidden = collect_forbidden_values(cfg)
     if extra_forbidden_values:
         forbidden.extend(v for v in extra_forbidden_values if v)
     assert_snapshot_sanitized(snapshot, forbidden_values=forbidden)
@@ -263,6 +264,7 @@ def _run_loop(
                 _, payload_bytes = build_and_serialize_snapshot(
                     config_path,
                     push_interval_seconds=interval_seconds,
+                    config=config,
                     service=svc,
                     extra_forbidden_values=[token],
                 )

@@ -285,6 +285,8 @@ def test_assert_snapshot_sanitized_detects_leaks(tmp_path: Path) -> None:
         "fe80::1",
         "fd12:3456:789a::1",
         "fc00::1",
+        "8.8.8.8",
+        "2001:db8::1",
     ):
         bad = json.loads(json.dumps(base))
         bad["status"]["stability_label"] = f"ip={private_ip}"

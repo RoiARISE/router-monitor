@@ -1312,5 +1312,24 @@ def diagnose_config(
                 )
             )
 
+    if cfg.logging.events_max_bytes == 0:
+        diagnostics.append(
+            ConfigDiagnostic(
+                level="warn",
+                category="logging_rotation",
+                message="logging.events_max_bytes が 0 のためログローテーションが無効です（ディスク枯渇に注意）",
+                hint="通常運用では正の値（例: 10485760 = 10MB）を設定してください",
+            )
+        )
+    elif cfg.logging.events_backup_count == 0:
+        diagnostics.append(
+            ConfigDiagnostic(
+                level="warn",
+                category="logging_rotation",
+                message="logging.events_backup_count が 0 のため、上限到達時にバックアップなしでログが削除されます",
+                hint="履歴を保持する場合は 1 以上（例: 5）を設定してください",
+            )
+        )
+
     diagnostics.extend(_diagnose_storage_and_quality(cfg))
     return cfg, diagnostics
