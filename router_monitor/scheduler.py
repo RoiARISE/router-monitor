@@ -174,11 +174,20 @@ class TaskScheduler:
                 )
         return results
 
-    def close(self, wait: bool = True) -> None:
+    def close(self, wait: bool = True, timeout: Optional[float] = None) -> None:
+        inflight: List[concurrent.futures.Future[Tuple[Any, float]]] = []
         with self._lock:
-            if not self._closed:
-                self._closed = True
-                self._executor.shutdown(wait=wait)
+            if self._closed:
+                return
+            self._closed = True
+            inflight = [f for f in self._inflight.values() if not f.done()]
+            for f in inflight:
+                f.cancel()
+        if timeout is not None and inflight:
+            concurrent.futures.wait(inflight, timeout=max(0.0, float(timeout)))
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        else:
+            self._executor.shutdown(wait=wait, cancel_futures=not wait)
 
     def __enter__(self) -> "TaskScheduler":
         return self

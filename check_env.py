@@ -39,7 +39,12 @@ from router_monitor.cli_utils import (
     supports_color,
     yellow,
 )
-from router_monitor.config import Config, ConfigDiagnostic, diagnose_config
+from router_monitor.config import (
+    Config,
+    ConfigDiagnostic,
+    diagnose_config,
+    estimate_power_cycle_worst_case_seconds,
+)
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
 _DEFAULT_SYSTEMD_TIMEOUT_STOP_SEC = 600
@@ -69,21 +74,17 @@ _DASHBOARD_PLACEHOLDER_HOSTS = frozenset(
 )
 
 
-def estimate_power_cycle_worst_case_seconds(cfg: Config) -> int:
-    """HA タイムアウト・リトライ設定から電源サイクル 1 回の最悪所要時間（秒）を見積もる。"""
-    req_timeout = int(cfg.home_assistant.request_timeout_seconds)
-    retries = max(1, int(cfg.home_assistant.retries))
-    retry_interval = max(0, int(cfg.home_assistant.retry_interval_seconds))
-    off_duration = max(0, int(cfg.power_cycle.off_duration_seconds))
-
-    # _set_state 1 回あたりの最悪時間: (POST + 2秒待機 + GET検証) * retries + リトライ間隔
-    per_attempt = req_timeout + 2 + req_timeout
-    set_state_worst = retries * per_attempt + max(0, retries - 1) * retry_interval
-
-    # OFF 失敗→ON 復旧経路 vs OFF 成功→OFF 保持→ON 復旧最悪経路 の大きい方
-    off_fail_path = req_timeout + 2 * set_state_worst
-    off_ok_on_fail_path = req_timeout + per_attempt + off_duration + set_state_worst
-    return max(off_fail_path, off_ok_on_fail_path)
+_PUBLIC_STATUS_PLACEHOLDER_TOKENS = frozenset(
+    {
+        "replace-with-random-token",
+        "change-me",
+        "changeme",
+        "your-token",
+        "your-push-token",
+        "token",
+        "secret",
+    }
+)
 
 
 @dataclass
@@ -299,6 +300,43 @@ class EnvChecker:
         if not has_issue:
             self.ok(f"{dashboard_env.name} の認証・ホスト設定を確認しました")
 
+    def check_public_status_env(self, env_path: str) -> None:
+        """同一ディレクトリに .public-status.env が存在する場合、パーミッションとトークンを検査する。"""
+        pub_env = Path(env_path).parent / ".public-status.env"
+        if not pub_env.is_file():
+            return
+
+        has_issue = False
+        if os.name == "posix":
+            try:
+                mode = stat.S_IMODE(pub_env.stat().st_mode)
+                if mode & 0o077:
+                    self.warn(
+                        f"{pub_env} のパーミッションが緩すぎます (現在: {oct(mode)})",
+                        hint=f"chmod 600 {pub_env} を実行してください",
+                    )
+                    has_issue = True
+            except OSError:
+                pass
+
+        try:
+            values = dotenv_values(pub_env)
+        except OSError as exc:
+            self.warn(f"{pub_env} を読み込めませんでした: {exc}")
+            return
+
+        raw_token = (values.get("PUBLIC_STATUS_PUSH_TOKEN") or "").strip()
+        if raw_token:
+            if raw_token.lower() in _PUBLIC_STATUS_PLACEHOLDER_TOKENS or len(raw_token) < 8:
+                self.error(
+                    f"{pub_env} の PUBLIC_STATUS_PUSH_TOKEN がテンプレート値または短すぎます",
+                    hint="openssl rand -hex 32 などで生成した 8 文字以上のランダムトークンへ変更してください",
+                )
+                has_issue = True
+
+        if not has_issue:
+            self.ok(f"{pub_env.name} のパーミッション・トークン設定を確認しました")
+
     def check_external_commands(self, *, arp_enabled: bool = False) -> None:
         """監視で使用する外部コマンド（ping / arping / nmcli / bluetoothctl）の有無と実行可否を確認する。"""
         if shutil.which("ping"):
@@ -408,6 +446,7 @@ class EnvChecker:
             self.check_power_cycle_timeout_margin(cfg)
 
         self.check_dashboard_env(env_path)
+        self.check_public_status_env(env_path)
 
         ha_token_error = any(d.category == "ha_token" and d.level == "error" for d in diagnostics)
         if check_ha and cfg is not None and not ha_token_error:

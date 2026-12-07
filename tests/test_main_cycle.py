@@ -243,8 +243,8 @@ def test_check_missed_daily_report_on_startup():
 
 
 def test_run_cycle_prioritizes_stuck_off_recovery_and_blocks_power_cycle():
-    """relay_stuck_off=True のとき run_cycle 先頭で ensure_on リカバリを最優先実行し、
-    未復旧の間は通常の ping / perform_power_cycle を行わないこと。"""
+    """relay_stuck_off=True のとき run_cycle 先頭で ensure_on リカバリを試行し、
+    未復旧の間も Ping 監視自体は止めずに power_cycle だけをブロックすること。"""
     from router_monitor.state_machines.router_sm import RouterStateMachine
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -262,9 +262,17 @@ def test_run_cycle_prioritizes_stuck_off_recovery_and_blocks_power_cycle():
         router_sm.state = RouterState.FAILED
         router_sm.relay_stuck_off = True
 
-        # 1サイクル目: ensure_on 失敗 -> 通常サイクル・power_cycle は走らない
+        # 1サイクル目: ensure_on 失敗しても Ping 監視は継続し、router_ok=False なら stuck_off 維持・power_cycle ブロック
         with (
-            patch.object(monitor_main, "ping_targets_parallel") as mock_ping,
+            patch.object(
+                monitor_main,
+                "ping_targets_parallel",
+                return_value={
+                    "192.168.0.1": (False, None),
+                    "1.1.1.1": (False, None),
+                    "8.8.8.8": (False, None),
+                },
+            ) as mock_ping,
             patch.object(monitor_main, "nm_connectivity", return_value="none"),
             patch.object(monitor_main, "bluetooth_powered", return_value=True),
         ):
@@ -273,7 +281,7 @@ def test_run_cycle_prioritizes_stuck_off_recovery_and_blocks_power_cycle():
         assert router_sm.relay_stuck_off is True
         assert relay.ensure_on.call_count == 1
         relay.power_cycle.assert_not_called()
-        mock_ping.assert_not_called()
+        assert mock_ping.called
 
         # 2サイクル目: ensure_on 成功 -> relay_stuck_off 解除、POWER_CYCLE_WAIT で通常サイクルへ
         with (
@@ -375,7 +383,8 @@ def test_stop_signal_handler_is_reentrant_safe_and_does_not_log():
 
 
 def test_main_marks_relay_stuck_off_when_startup_ensure_on_fails():
-    """起動時の relay.ensure_on() が失敗した場合に router_sm.relay_stuck_off = True がセットされること。"""
+    """起動時の relay.ensure_on() が失敗した場合、ルーター無応答なら relay_stuck_off=True、
+    ルーターが応答していれば（単なる HA 起動遅延）relay_stuck_off=False で警告のみ記録すること。"""
     with tempfile.TemporaryDirectory() as tmp:
         cfg = make_config(Path(tmp))
         captured = {}
@@ -389,6 +398,7 @@ def test_main_marks_relay_stuck_off_when_startup_ensure_on_fails():
             patch("sys.argv", ["main.py"]),
             patch.object(monitor_main, "load_config", return_value=cfg),
             patch.object(monitor_main.RelayController, "ensure_on", side_effect=RuntimeError("HA booting")),
+            patch.object(monitor_main, "ping_with_rtt", return_value=(False, None)),
             patch.object(monitor_main, "run_cycle", side_effect=fake_run_cycle),
             patch.object(monitor_main.signal, "signal"),
         ):
@@ -401,6 +411,33 @@ def test_main_marks_relay_stuck_off_when_startup_ensure_on_fails():
             for line in Path(cfg.logging.events_path).read_text(encoding="utf-8").splitlines()
         ]
         assert any(e["event"] == "startup_ensure_on_failed_marked_stuck_off" for e in entries)
+
+    with tempfile.TemporaryDirectory() as tmp2:
+        cfg2 = make_config(Path(tmp2))
+        captured2 = {}
+
+        def fake_run_cycle2(config, router_sm, upstream_sm, jlog, notifier=None, stop_event=None):
+            captured2["relay_stuck_off"] = router_sm.relay_stuck_off
+            if stop_event is not None:
+                stop_event.set()
+
+        with (
+            patch("sys.argv", ["main.py"]),
+            patch.object(monitor_main, "load_config", return_value=cfg2),
+            patch.object(monitor_main.RelayController, "ensure_on", side_effect=RuntimeError("HA booting")),
+            patch.object(monitor_main, "ping_with_rtt", return_value=(True, 1.2)),
+            patch.object(monitor_main, "run_cycle", side_effect=fake_run_cycle2),
+            patch.object(monitor_main.signal, "signal"),
+        ):
+            rc2 = monitor_main.main()
+
+        assert rc2 == 0
+        assert captured2.get("relay_stuck_off") is False
+        entries2 = [
+            json.loads(line)
+            for line in Path(cfg2.logging.events_path).read_text(encoding="utf-8").splitlines()
+        ]
+        assert any(e["event"] == "startup_ensure_on_failed_router_alive" for e in entries2)
 
 
 # -- Phase 3: H-4, H-9, M-3, M-14 ------------------------------------------
@@ -1070,7 +1107,8 @@ def test_persisted_state_atomic_save_0600_and_restore_on_startup():
         assert captured["state"] == RouterState.FAILED
         assert captured["retry_count"] == 2
         assert captured["relay_fail_count"] == 1
-        assert captured["relay_stuck_off"] is True
+        # 起動時 relay.ensure_on() が成功したため永続化されていた relay_stuck_off は解消されること
+        assert captured["relay_stuck_off"] is False
         assert captured["can_reboot"] is False
         assert captured["session_start_time"] is not None
 

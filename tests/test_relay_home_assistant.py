@@ -539,6 +539,7 @@ def test_power_cycle_off_wait_interruptible_by_stop_event():
 
     rc = make_controller(retries=1, sleep_fn=lambda _s: None)
     post_calls = []
+    stop_event = threading.Event()
 
     def fake_post(url, **kwargs):
         post_calls.append(url)
@@ -547,10 +548,12 @@ def test_power_cycle_off_wait_interruptible_by_stop_event():
     states = iter(["on", "off", "on"])
 
     def fake_get(url, **kwargs):
-        return _resp(200, {"state": next(states)})
+        st = next(states)
+        if st == "off":
+            # OFF 確認完了時点で停止シグナルが入る状況を模擬
+            stop_event.set()
+        return _resp(200, {"state": st})
 
-    stop_event = threading.Event()
-    stop_event.set()
     t0 = time.monotonic()
     with (
         patch.object(rc._session, "post", side_effect=fake_post),
@@ -561,6 +564,36 @@ def test_power_cycle_off_wait_interruptible_by_stop_event():
     assert elapsed < 2.0
     assert any("turn_off" in u for u in post_calls)
     assert any("turn_on" in u for u in post_calls)
+
+
+def test_power_cycle_aborts_turn_off_retries_when_stop_event_set():
+    import threading
+
+    import pytest
+
+    rc = make_controller(retries=3, retry_interval_seconds=10, sleep_fn=lambda _s: None)
+    stop_event = threading.Event()
+    post_calls = []
+
+    def fake_post(url, **kwargs):
+        post_calls.append(url)
+        if "turn_off" in url:
+            stop_event.set()
+            return _resp(500)
+        return _resp(200)
+
+    def fake_get(url, **kwargs):
+        return _resp(200, {"state": "on"})
+
+    with (
+        patch.object(rc._session, "post", side_effect=fake_post),
+        patch.object(rc._session, "get", side_effect=fake_get),
+    ):
+        with pytest.raises(RelayOperationFailed):
+            rc.power_cycle(off_duration=30, stop_event=stop_event)
+
+    # 1回目の turn_off で stop_event が立ったため、2回目・3回目の turn_off は実行されず即中断される
+    assert sum(1 for u in post_calls if "turn_off" in u) == 1
 
 
 

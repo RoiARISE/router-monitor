@@ -213,20 +213,39 @@ class RelayController:
         self,
         target: str,
         sleep_fn: Callable[[float], None] | None = None,
+        stop_event: Optional[threading.Event] = None,
+        max_retries: Optional[int] = None,
     ) -> None:
         """
         target（"on" または "off"）になるまでリトライする。
         リトライ上限に達しても状態が一致しない場合は RelayOperationFailed を送出する。
 
         sleep_fn を差し替えることでテスト時に実際の待機をスキップできる。
+        target == "off" の場合、stop_event がセットされていれば新規の OFF 試行や待機を即中断する。
         """
         effective_sleep = self._sleep if sleep_fn is None else sleep_fn
         service = "turn_on" if target == "on" else "turn_off"
+        total_attempts = self.retries if max_retries is None else max(1, int(max_retries))
+        interruptible = target == "off" and stop_event is not None
+
+        def _wait(seconds: float) -> bool:
+            if seconds <= 0:
+                return False
+            if interruptible and stop_event is not None and sleep_fn is None:
+                return stop_event.wait(timeout=seconds)
+            effective_sleep(seconds)
+            return bool(interruptible and stop_event is not None and stop_event.is_set())
 
         last_error: Exception | None = None
         service_called = False
         last_state: str | None = None
-        for attempt in range(1, self.retries + 1):
+        for attempt in range(1, total_attempts + 1):
+            if interruptible and stop_event is not None and stop_event.is_set():
+                raise RelayOperationFailed(
+                    f"aborted setting {self.entity_id} to '{target}' due to stop signal",
+                    last_state=last_state,
+                    service_called=service_called,
+                )
             last_state = None
             try:
                 try:
@@ -238,7 +257,12 @@ class RelayController:
                     service_called = True
                     raise
                 service_called = True
-                effective_sleep(2)  # BLE の反映を待つ
+                if _wait(2):
+                    raise RelayOperationFailed(
+                        f"aborted setting {self.entity_id} to '{target}' due to stop signal",
+                        last_state=last_state,
+                        service_called=service_called,
+                    )
                 try:
                     state = self.get_state()
                 except HomeAssistantAuthError as exc:
@@ -262,11 +286,16 @@ class RelayController:
                 attempt=attempt,
                 error=str(last_error),
             )
-            if attempt < self.retries:
-                effective_sleep(self.retry_interval)
+            if attempt < total_attempts:
+                if _wait(self.retry_interval):
+                    raise RelayOperationFailed(
+                        f"aborted setting {self.entity_id} to '{target}' due to stop signal",
+                        last_state=last_state,
+                        service_called=service_called,
+                    )
 
         raise RelayOperationFailed(
-            f"failed to set {self.entity_id} to '{target}' after {self.retries} attempts: {last_error}",
+            f"failed to set {self.entity_id} to '{target}' after {total_attempts} attempts: {last_error}",
             last_state=last_state,
             service_called=service_called,
         )
@@ -279,14 +308,19 @@ class RelayController:
         """プラグを OFF にして反映を確認する。"""
         self._set_state("off", sleep_fn=sleep_fn)
 
-    def ensure_on(self, sleep_fn: Callable[[float], None] | None = None) -> bool:
+    def ensure_on(
+        self,
+        sleep_fn: Callable[[float], None] | None = None,
+        *,
+        max_retries: Optional[int] = None,
+    ) -> bool:
         """プラグが ON 以外（off / unavailable / unknown 等）の場合に ON への復元を試行する（安全弁）。
         ON 状態を確認できた場合は True を返し、失敗時は例外を送出する。"""
         try:
             state = self.get_state()
             if state != "on":
                 self.log("relay_unexpected_off_detected_recovering", state=state)
-                self._set_state("on", sleep_fn=sleep_fn)
+                self._set_state("on", sleep_fn=sleep_fn, max_retries=max_retries)
             return True
         except Exception as exc:
             self.log("relay_ensure_on_failed", error=str(exc))
@@ -314,7 +348,7 @@ class RelayController:
         orig_exc: BaseException | None = None
         try:
             try:
-                self._set_state("off", sleep_fn=effective_sleep)
+                self._set_state("off", sleep_fn=effective_sleep, stop_event=stop_event)
             except HomeAssistantAuthError as exc:
                 orig_exc = exc
                 if getattr(exc, "service_called", False):

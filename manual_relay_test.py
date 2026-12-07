@@ -10,8 +10,15 @@ RelayController の実機テストスクリプト。
 """
 
 import argparse
+import os
 import sys
-from typing import List, Optional
+from pathlib import Path
+from typing import Any, List, Optional
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 from router_monitor.cli_utils import add_config_args
 from router_monitor.config import load_config
@@ -73,6 +80,38 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"OFF 維持時間: {args.off_duration} 秒")
     print()
 
+    lock_fp: Any = None
+    logging_cfg = getattr(cfg, "logging", None)
+    events_path = getattr(logging_cfg, "events_path", None)
+    if not args.dry_run and isinstance(events_path, (str, Path)) and str(events_path).strip():
+        lock_path = Path(events_path).parent / ".router-monitor.lock"
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            if fcntl is not None:
+                fd = os.open(
+                    str(lock_path),
+                    os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                lock_fp = os.fdopen(fd, "r+", encoding="utf-8")
+                try:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    lock_fp.close()
+                    lock_fp = None
+                    print(
+                        f"エラー: 監視サービス (router-monitor) が稼働中のため実行できません ({lock_path})。\n"
+                        "       先に `sudo systemctl stop router-monitor.service` 等で停止してから実行してください。",
+                        file=sys.stderr,
+                    )
+                    return 1
+        except OSError as exc:
+            if lock_fp is not None:
+                lock_fp.close()
+                lock_fp = None
+            print(f"エラー: インスタンスロックの取得に失敗しました ({lock_path}): {exc}", file=sys.stderr)
+            return 1
+
     if not args.dry_run and not args.yes:
         print(
             f"警告: {cfg.home_assistant.entity_id} の電源を {args.off_duration} 秒間 OFF にして再投入します。"
@@ -81,9 +120,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             answer = input("実行しますか？ [y/N]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
+            if lock_fp is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_fp.close()
             print("\n中止しました。", file=sys.stderr)
             return 1
         if answer not in ("y", "yes"):
+            if lock_fp is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_fp.close()
             print("中止しました。")
             return 1
         print()
@@ -174,6 +225,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     finally:
         relay.close()
+        if lock_fp is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            finally:
+                lock_fp.close()
 
 
 if __name__ == "__main__":

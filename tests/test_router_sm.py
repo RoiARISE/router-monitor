@@ -1380,5 +1380,106 @@ def test_execute_power_cycle_with_explicit_command():
     assert sm.state == RouterState.POWER_CYCLE_WAIT
 
 
+def test_upstream_prolonged_reboots_at_most_once_per_outage_and_respects_partial_v6():
+    """ISP 障害中の連続再起動を 1 回に制限し、IPv6 正常（partial_upstream_ok=True）時は抑止すること。"""
+    from unittest.mock import MagicMock
+
+    clock = FakeClock()
+    relay = MagicMock()
+    sm, _ = make_sm(
+        clock=clock,
+        relay=relay,
+        fail_threshold=2,
+        cooldown_seconds=60,
+        reboot_lock_seconds=120,
+        upstream_reboot_after_seconds=300,
+        failed_resume_seconds=60,
+        session_reset_seconds=600,
+    )
+
+    # IPv4 不通でも partial_upstream_ok=True（IPv6 正常）なら 300s 経過しても再起動しない
+    sm.tick(router_ok=True, external_ok=False, partial_upstream_ok=True)
+    clock.advance(400)
+    sm.tick(router_ok=True, external_ok=False, partial_upstream_ok=True)
+    assert sm.state == RouterState.NORMAL
+
+    # 完全な外部不通が 300s 継続すると 1 回目の upstream_prolonged 再起動
+    sm.tick(router_ok=True, external_ok=False)
+    clock.advance(300)
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.DOWN
+    assert sm.reboot_reason == "upstream_prolonged"
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.POWER_CYCLE_REQUEST
+    assert sm.execute_power_cycle() is True
+    assert sm.state == RouterState.POWER_CYCLE_WAIT
+
+    # クールダウン後 VERIFYING で依然としてルーターOK・外部NG -> DOWN で連打せず NORMAL へ戻り再発火もしない
+    clock.advance(60)
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.VERIFYING
+    sm.tick(router_ok=True, external_ok=False)
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.NORMAL
+
+    # さらに長時間外部不通が続いても 2 回目の upstream_prolonged 再起動は発動しない
+    clock.advance(1000)
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.NORMAL
+
+    # 一度外部疎通が回復すれば再びトリガー可能に戻る
+    sm.tick(router_ok=True, external_ok=True)
+    sm.tick(router_ok=True, external_ok=False)
+    clock.advance(300)
+    sm.tick(router_ok=True, external_ok=False)
+    assert sm.state == RouterState.DOWN
+
+
+def test_relay_fail_backoff_and_down_contradictory_escape():
+    """relay_fail_count に応じて failed_resume_seconds が指数バックオフすること、および
+    DOWN での矛盾応答が fail_threshold 回連続したら NORMAL へ脱出すること。"""
+    from unittest.mock import MagicMock
+
+    clock = FakeClock()
+    relay = MagicMock()
+    relay.power_cycle.side_effect = RuntimeError("HA unreachable")
+    sm, _ = make_sm(
+        clock=clock,
+        relay=relay,
+        fail_threshold=2,
+        failed_resume_seconds=100,
+    )
+
+    # 1回目のリレー失敗 (relay_fail_count=1 -> 待機 100s)
+    run_failures(sm, 2)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.execute_power_cycle() is False
+    assert sm.state == RouterState.FAILED
+    assert sm.relay_fail_count == 1
+    clock.advance(100)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.SUSPECT
+
+    # 2回目のリレー失敗 (relay_fail_count=2 -> 指数バックオフで 200s 待機)
+    run_failures(sm, 2)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.execute_power_cycle() is False
+    assert sm.relay_fail_count == 2
+    clock.advance(150)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.FAILED
+    clock.advance(50)
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.SUSPECT
+
+    # DOWN で矛盾応答が fail_threshold(2) 回連続したら NORMAL へ戻る
+    run_failures(sm, 2)
+    assert sm.state == RouterState.DOWN
+    sm.tick(router_ok=False, external_ok=True)
+    assert sm.state == RouterState.DOWN
+    sm.tick(router_ok=False, external_ok=True)
+    assert sm.state == RouterState.NORMAL
+
+
 
 

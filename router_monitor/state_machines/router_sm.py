@@ -80,6 +80,7 @@ class RouterStateMachine:
         upstream_reboot_after_seconds: int = 0,
         upstream_reboot_after_seconds_limited: int = 0,
         session_reset_seconds: int = 1800,
+        interval_seconds: int = 30,
         verify_timeout_seconds: Optional[float] = None,
         host_link_ok: Optional[HostLinkFn] = None,
         connectivity: Optional[Callable[[], Optional[str]]] = None,
@@ -98,8 +99,11 @@ class RouterStateMachine:
         self.upstream_reboot_after_seconds = upstream_reboot_after_seconds
         self.upstream_reboot_after_seconds_limited = upstream_reboot_after_seconds_limited
         self.session_reset_seconds = session_reset_seconds
+        self.interval_seconds = max(1, int(interval_seconds))
         if verify_timeout_seconds is None:
-            self.verify_timeout_seconds: float = float(max(300, cooldown_seconds * 3))
+            self.verify_timeout_seconds: float = float(
+                max(300, self.verify_success_required * self.interval_seconds * 4)
+            )
         else:
             self.verify_timeout_seconds = float(verify_timeout_seconds)
         self.host_link_ok: HostLinkFn = host_link_ok or (lambda: True)
@@ -128,6 +132,12 @@ class RouterStateMachine:
         self._notify_recovery_pending: bool = False
         # 外部不通の継続時間追跡用 (monotonic timestamp)
         self._external_down_since: Optional[float] = None
+        # 1回の継続外部不通につき upstream_prolonged 再起動を最大1回に制限するフラグ
+        self._upstream_reboot_attempted: bool = False
+        # DOWN 状態での矛盾応答 (router_ok=False, external_ok=True) 連続回数
+        self._down_contradictory_count: int = 0
+        # 直近の power_cycle で ON 復旧失敗した直後か（シャットダウン時の二重全リトライ回避用）
+        self.last_power_cycle_on_recovery_failed: bool = False
         # 再起動の理由 ("router_unresponsive" または "upstream_prolonged")
         self.reboot_reason: str = "router_unresponsive"
         # 障害セッション開始時刻
@@ -183,6 +193,7 @@ class RouterStateMachine:
             upstream_reboot_after_seconds=cfg.thresholds.upstream_reboot_after_seconds,
             upstream_reboot_after_seconds_limited=cfg.thresholds.upstream_reboot_after_seconds_limited,
             session_reset_seconds=cfg.thresholds.session_reset_seconds,
+            interval_seconds=cfg.interval_seconds,
             verify_timeout_seconds=effective_verify_timeout,
             host_link_ok=host_link_ok,
             connectivity=connectivity,
@@ -361,9 +372,23 @@ class RouterStateMachine:
             attempt=self.retry_count + 1,
         )
 
-    def tick(self, router_ok: bool, external_ok: bool, *, connectivity: Any = _UNSET) -> None:
-        """監視サイクルごとに 1 回呼び出され、最新の ping 結果を受け取る。"""
+    def tick(
+        self,
+        router_ok: bool,
+        external_ok: bool,
+        *,
+        connectivity: Any = _UNSET,
+        partial_upstream_ok: bool = False,
+    ) -> None:
+        """監視サイクルごとに 1 回呼び出され、最新の ping 結果を受け取る。
+
+        partial_upstream_ok=True（例: IPv4 のみ不通で IPv6 は正常）のときは、
+        完全な上流断とはみなさず upstream_prolonged 再起動トリガーを抑止する。
+        """
         if external_ok:
+            self._external_down_since = None
+            self._upstream_reboot_attempted = False
+        elif partial_upstream_ok:
             self._external_down_since = None
         elif self._external_down_since is None:
             self._external_down_since = self.clock()
@@ -381,11 +406,13 @@ class RouterStateMachine:
 
     def _handle_normal(self, router_ok: bool, external_ok: bool) -> None:
         # 外部のみ不通が長時間継続しているかチェック (上流/WAN 不通による再起動トリガー)
+        # ISP 障害時の延々たる再起動ループを防ぐため、1回の継続外部不通につき最大1回に制限する。
         if (
             router_ok
             and not external_ok
             and self.upstream_reboot_after_seconds > 0
             and self._external_down_since is not None
+            and not self._upstream_reboot_attempted
         ):
             effective_wait = self._effective_upstream_wait()
             if (
@@ -441,9 +468,17 @@ class RouterStateMachine:
 
         # 矛盾状態（ルーター ping は失敗しているが外部通信は成功している）:
         # ルーターが実トラフィックを転送できているため電源サイクルを実行せず再観測する。
+        # 長期滞留を防ぐため fail_threshold 回連続したら NORMAL へ戻す。
         if not router_ok and external_ok:
-            self.log("contradictory_ping_in_down_skipping_power_cycle")
+            self._down_contradictory_count += 1
+            self.log(
+                "contradictory_ping_in_down_skipping_power_cycle",
+                consecutive_count=self._down_contradictory_count,
+            )
+            if self._down_contradictory_count >= self.fail_threshold:
+                self._cancel_down_to_normal()
             return
+        self._down_contradictory_count = 0
 
         # ルーター自身は応答しているが外部が不通の場合（上流回線の障害）:
         # upstream_prolonged が立っていない限り再起動は行わず NORMAL へ戻る。
@@ -519,7 +554,12 @@ class RouterStateMachine:
                 )
                 self.verify_fail_count = 0
                 self._verifying_since = None
-                self._enter_down()
+                if router_ok and not external_ok:
+                    # ルーター自身は応答しており外部不通のみ継続している場合は、
+                    # upstream_prolonged のまま連続再起動しないよう NORMAL へ戻す。
+                    self._cancel_down_to_normal()
+                else:
+                    self._enter_down()
                 return
 
         # 成功/失敗のフラッピングで VERIFYING に無限滞留するのを防ぐ滞在時間上限
@@ -536,13 +576,27 @@ class RouterStateMachine:
                 self.verify_success_count = 0
                 self.verify_fail_count = 0
                 self._verifying_since = None
-                self._enter_down()
+                if router_ok and not external_ok:
+                    self._cancel_down_to_normal()
+                else:
+                    self._enter_down()
+
+    def _effective_failed_resume_seconds(self) -> float:
+        """リレー操作失敗が続いた場合は failed_resume_seconds を指数バックオフする（上限 3600 秒）。"""
+        base = float(self.failed_resume_seconds)
+        if self.relay_fail_count <= 1 or base <= 0:
+            return base
+        factor = min(2 ** (self.relay_fail_count - 1), 16)
+        return min(base * factor, max(base, 3600.0))
 
     def _handle_failed(self, router_ok: bool, external_ok: bool) -> None:
         if router_ok and external_ok:
             self._enter_normal()
             return
-        if self._failed_since is None or (self.clock() - self._failed_since >= self.failed_resume_seconds):
+        if self.relay_stuck_off:
+            return
+        required_wait = self._effective_failed_resume_seconds()
+        if self._failed_since is None or (self.clock() - self._failed_since >= required_wait):
             # session_reset_seconds 経過している場合は retry_count をリセットして再試行を可能にする
             if (
                 self.session_reset_seconds > 0
@@ -557,8 +611,8 @@ class RouterStateMachine:
                 self.retry_count = 0
                 self._session_start_time = self.clock()
                 self._failed_notified = False
-                self._external_down_since = None
 
+            self._external_down_since = None
             self.state = RouterState.SUSPECT
             self.fail_count = 0
             self.log("resumed_monitoring_from_failed", retry_count=self.retry_count)
@@ -569,6 +623,7 @@ class RouterStateMachine:
         if self._session_start_time is None:
             self._session_start_time = self.clock()
         self._verifying_since = None
+        self._down_contradictory_count = 0
         self.state = RouterState.DOWN
         self.log("router_down_confirmed", fail_count=self.fail_count, reason=self.reboot_reason)
 
@@ -598,6 +653,7 @@ class RouterStateMachine:
             raise RuntimeError("perform_power_cycle called outside POWER_CYCLE_REQUEST")
 
         self._power_cycle_request_since = None
+        self.last_power_cycle_on_recovery_failed = False
 
         if self.relay_stuck_off:
             self.log("power_cycle_blocked_while_relay_stuck_off")
@@ -627,6 +683,7 @@ class RouterStateMachine:
             self.relay_fail_count += 1
             if getattr(exc, "on_recovery_failed", False):
                 self.relay_stuck_off = True
+                self.last_power_cycle_on_recovery_failed = True
                 self.log("relay_stuck_off_detected", error=str(exc))
                 self._send_notify(format_relay_stuck_off_detected(), urgent=True)
                 self._enter_failed(suppress_notify=True)
@@ -640,6 +697,8 @@ class RouterStateMachine:
         self.last_reboot_time = self.clock()
         self._cooldown_until = self.clock() + self.cooldown_seconds
         self._external_down_since = None
+        if resolved_cmd.reason == "upstream_prolonged":
+            self._upstream_reboot_attempted = True
         self._notify_recovery_pending = True
         self.state = RouterState.POWER_CYCLE_WAIT
         self.log(
@@ -653,7 +712,7 @@ class RouterStateMachine:
         """後方互換ラッパ: 現在の POWER_CYCLE_REQUEST コマンドを実行する。"""
         return self.execute_power_cycle()
 
-    def try_recover_stuck_off(self) -> bool:
+    def try_recover_stuck_off(self, *, max_retries: Optional[int] = None) -> bool:
         """
         relay_stuck_off が真のあいだ、通常の FAILED 待機を待たず最優先で
         relay.ensure_on() を試行する。
@@ -666,7 +725,20 @@ class RouterStateMachine:
             return False
 
         try:
-            self.relay.ensure_on()
+            ensure_on_fn: Any = self.relay.ensure_on
+            if max_retries is not None:
+                try:
+                    import inspect as _inspect
+
+                    accepts_max = "max_retries" in _inspect.signature(ensure_on_fn).parameters
+                except (TypeError, ValueError):
+                    accepts_max = False
+                if accepts_max:
+                    ensure_on_fn(max_retries=max_retries)
+                else:
+                    ensure_on_fn()
+            else:
+                ensure_on_fn()
         except Exception as exc:
             self._stuck_off_recovery_fails = getattr(self, "_stuck_off_recovery_fails", 0) + 1
             self.log(
@@ -680,6 +752,7 @@ class RouterStateMachine:
 
         self._stuck_off_recovery_fails = 0
         self.relay_stuck_off = False
+        self.last_power_cycle_on_recovery_failed = False
         self.log("relay_stuck_off_recovered")
         self._send_notify(format_relay_stuck_off_recovered())
         if self.state == RouterState.FAILED:
@@ -715,6 +788,7 @@ class RouterStateMachine:
         self.verify_success_count = 0
         self.verify_fail_count = 0
         self._verifying_since = None
+        self._down_contradictory_count = 0
         self.reboot_reason = "router_unresponsive"
 
     def _enter_normal(self) -> None:
@@ -728,14 +802,17 @@ class RouterStateMachine:
         self.verify_success_count = 0
         self.verify_fail_count = 0
         self._verifying_since = None
+        self._down_contradictory_count = 0
         self._failed_notified = False
         self._notify_recovery_pending = False
         self.reboot_reason = "router_unresponsive"
         self._external_down_since = None
+        self._upstream_reboot_attempted = False
         self._session_start_time = None
         self.relay_fail_count = 0
         self.retry_count = 0
         self.relay_stuck_off = False
+        self.last_power_cycle_on_recovery_failed = False
 
         if was_failing:
             self.log(

@@ -347,3 +347,20 @@ def test_check_env_warns_on_zero_log_rotation_settings(tmp_path):
     assert any("events_backup_count" in r.msg for r in c2.results if r.level == "warn")
 
 
+
+
+def test_check_env_detects_public_status_env_placeholder_and_permissions(tmp_path):
+    cfg_p, env_p = _prepare(tmp_path)
+    pub_env = tmp_path / ".public-status.env"
+    pub_env.write_text("PUBLIC_STATUS_PUSH_TOKEN=replace-with-random-token\n", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(pub_env, 0o644)
+
+    checker = EnvChecker()
+    code = checker.run(cfg_p, env_p)
+    assert code == 2
+    err_msgs = [r.msg for r in checker.results if r.level == "error"]
+    warn_msgs = [r.msg for r in checker.results if r.level == "warn"]
+    assert any("PUBLIC_STATUS_PUSH_TOKEN" in m for m in err_msgs)
+    if os.name == "posix":
+        assert any(".public-status.env" in m and "パーミッション" in m for m in warn_msgs)

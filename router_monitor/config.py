@@ -33,6 +33,29 @@ _DEFAULT_ENV_PATH = ".env"
 _PLACEHOLDER_HA_TOKEN = "your_home_assistant_long_lived_token_here"
 _PLACEHOLDER_DISCORD_WEBHOOK = "https://discord.com/api/webhooks/xxxx"
 _SAMPLE_ENTITY_ID = "switch.switchbot_plug_router"
+MAX_POWER_CYCLE_WORST_CASE_SECONDS = 1200
+
+
+def estimate_power_cycle_worst_case_seconds(cfg: "Config") -> int:
+    """HA タイムアウト・リトライ設定から電源サイクル 1 回の最悪所要時間（秒）を見積もる。
+
+    connect タイムアウト (min(5, timeout)) + read タイムアウト (timeout) および
+    check_connectivity()・OFF 失敗→ON 復旧経路・OFF 成功→OFF 保持→ON 復旧経路を含めて算出する。
+    """
+    req_timeout = int(cfg.home_assistant.request_timeout_seconds)
+    req_worst = req_timeout + min(5, req_timeout)
+    retries = max(1, int(cfg.home_assistant.retries))
+    retry_interval = max(0, int(cfg.home_assistant.retry_interval_seconds))
+    off_duration = max(0, int(cfg.power_cycle.off_duration_seconds))
+
+    # _set_state 1 回あたりの最悪時間: (POST + 2秒待機 + GET検証) * retries + リトライ間隔
+    per_attempt = req_worst + 2 + req_worst
+    set_state_worst = retries * per_attempt + max(0, retries - 1) * retry_interval
+
+    # OFF 失敗→ON 復旧経路 vs OFF 成功→OFF 保持→ON 復旧最悪経路 の大きい方
+    off_fail_path = req_worst + 2 * set_state_worst
+    off_ok_on_fail_path = req_worst + per_attempt + off_duration + set_state_worst
+    return max(off_fail_path, off_ok_on_fail_path)
 
 DiagnosticLevel = Literal["ok", "warn", "error"]
 
@@ -88,7 +111,7 @@ class NotifyConfig:
     discord_webhook_url: str = ""       # from .env
     misskey_api_token: str = ""         # from .env
     misskey_instance_url: str = ""      # from .env
-    misskey_visibility: str = "specified"
+    misskey_visibility: str = "home"
     quiet_hours_enabled: bool = False
     quiet_hours_start: str = "23:00"
     quiet_hours_end: str = "07:00"
@@ -435,7 +458,7 @@ def load_config(
             discord_webhook_url=_get_secret("DISCORD_WEBHOOK_URL"),
             misskey_api_token=_get_secret("MISSKEY_API_TOKEN"),
             misskey_instance_url=_get_secret("MISSKEY_INSTANCE_URL"),
-            misskey_visibility=str(notify_raw.get("misskey_visibility", "specified")),
+            misskey_visibility=str(notify_raw.get("misskey_visibility", "home")),
             quiet_hours_enabled=_require_bool(notify_raw, "quiet_hours_enabled", False, "notify.quiet_hours_enabled"),
             quiet_hours_start=str(notify_raw.get("quiet_hours_start", "23:00")),
             quiet_hours_end=str(notify_raw.get("quiet_hours_end", "07:00")),
@@ -680,6 +703,24 @@ def _validate(config: Config, *, require_secrets: bool = True) -> None:
     ):
         if _is_strict_int(val) and val > max_val:
             problems.append(f"{label} は {max_val} 以下である必要があります (現在: {val})")
+    if (
+        _is_strict_int(config.power_cycle.off_duration_seconds)
+        and _is_strict_int(config.home_assistant.request_timeout_seconds)
+        and _is_strict_int(config.home_assistant.retries)
+        and _is_strict_int(config.home_assistant.retry_interval_seconds)
+        and config.power_cycle.off_duration_seconds >= 1
+        and config.home_assistant.request_timeout_seconds >= 1
+        and config.home_assistant.retries >= 1
+        and config.home_assistant.retry_interval_seconds >= 0
+    ):
+        worst_case_sec = estimate_power_cycle_worst_case_seconds(config)
+        if worst_case_sec > MAX_POWER_CYCLE_WORST_CASE_SECONDS:
+            problems.append(
+                f"電源サイクル最悪所要時間の見積もり ({worst_case_sec}秒) が安全上限 "
+                f"({MAX_POWER_CYCLE_WORST_CASE_SECONDS}秒) を超えています。"
+                "home_assistant.request_timeout_seconds / retries / retry_interval_seconds / "
+                "power_cycle.off_duration_seconds の組み合わせを見直してください"
+            )
     if (
         _is_strict_int(config.thresholds.upstream_reboot_after_seconds)
         and _is_strict_int(config.thresholds.upstream_reboot_after_seconds_limited)
@@ -1265,6 +1306,15 @@ def diagnose_config(
                     message="Misskey 通知の設定が確認できました",
                 )
             )
+            if cfg.notify.misskey_visibility == "specified":
+                diagnostics.append(
+                    ConfigDiagnostic(
+                        level="warn",
+                        category="notify",
+                        message="notify.misskey_visibility が 'specified' ですが visibleUserIds は指定されません",
+                        hint="一部の Misskey サーバーではエラーまたは誰にも見えない投稿になるため、'home' や 'followers' 等の利用を推奨します",
+                    )
+                )
 
     # 6. ログ出力先（events_path / state_events_path / reboots_path）の親ディレクトリ存在・書込権限確認
     log_targets = [

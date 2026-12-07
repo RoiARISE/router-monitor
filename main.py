@@ -37,6 +37,7 @@ from router_monitor.checkers import (
     host_link_ok,
     nm_connectivity,
     ping_targets_parallel,
+    ping_with_rtt,
 )
 from router_monitor.cli_utils import add_config_args
 from router_monitor.config import Config, load_config
@@ -148,16 +149,22 @@ def _event_syslog_level(event: str) -> int:
     return logging.INFO
 
 
+def _sanitize_syslog_value(value: Any) -> str:
+    """syslog 出力値に含まれる改行文字をエスケープしてログ行偽造を防ぐ。"""
+    return str(value).replace("\r", "\\r").replace("\n", "\\n")
+
+
 def _mirror_event_to_syslog(event: str, **fields) -> None:
     """ping_cycle 以外の重要イベントを適切なログレベルで syslog (journalctl) へ出力する。"""
     if event == "ping_cycle":
         return
     level = _event_syslog_level(event)
+    safe_event = _sanitize_syslog_value(event)
     if fields:
-        detail = " ".join(f"{k}={v}" for k, v in fields.items())
-        syslog.log(level, "[event] %s %s", event, detail)
+        detail = " ".join(f"{k}={_sanitize_syslog_value(v)}" for k, v in fields.items())
+        syslog.log(level, "[event] %s %s", safe_event, detail)
     else:
-        syslog.log(level, "[event] %s", event)
+        syslog.log(level, "[event] %s", safe_event)
 
 
 def _attach_syslog_mirror(
@@ -678,18 +685,19 @@ def run_cycle(
         if stop_event is not None and stop_event.is_set():
             jlog.log_event("stuck_off_recovery_skipped_due_to_stop")
             return
-        recovered = router_sm.try_recover_stuck_off()
+        router_sm.try_recover_stuck_off()
         if is_real_sm and _state_snapshot(router_sm) != before_snapshot:
             _save_persisted_state(_state_file_path(config), router_sm)
             before_snapshot = _state_snapshot(router_sm)
-        if not recovered:
-            return
+        # ensure_on() に失敗しても、HA 一時不通で死活監視全体が止まるのを防ぐため
+        # 通常の Ping 観測・記録は継続する（電源サイクル実行のみ抑止される）。
 
     icmp_cfg = config.quality_monitor.icmp
     use_detailed = icmp_cfg.count > 1 or bool(icmp_cfg.external_v6)
     samples_to_store: list[dict[str, Any]] = []
     icmp_probe_results: list[ProbeResult] = []
     extra_cycle_fields: dict[str, Any] = {}
+    partial_upstream_ok = False
 
     if not use_detailed:
         all_hosts = [config.ping_targets.router_lan_ip, *config.ping_targets.external]
@@ -821,6 +829,12 @@ def run_cycle(
         external_ok = external_v4_ok if config.ping_targets.external else bool(external_v6_ok)
         if not config.ping_targets.external and external_v6_ok:
             external_ping_ms = external_v6_ping_ms
+        # IPv4 が不通でも IPv6 外部疎通が正常な片系断では、生きている IPv6 セッションを巻き添えにしない
+        partial_upstream_ok = bool(
+            config.ping_targets.external
+            and not external_v4_ok
+            and external_v6_ok is True
+        )
 
         extra_cycle_fields["external_loss_pct"] = external_loss_pct
         extra_cycle_fields["external_jitter_ms"] = external_jitter_ms
@@ -864,6 +878,14 @@ def run_cycle(
         if store is not None:
             samples_to_store = [res.to_sample_dict() for res in icmp_probe_results]
 
+    # ルーター自身が Ping に応答しているなら電源は確実に ON なので、誤判定/残留していた relay_stuck_off を解除する
+    if router_ok and getattr(router_sm, "relay_stuck_off", False) is True:
+        router_sm.relay_stuck_off = False
+        jlog.log_event("relay_stuck_off_cleared_by_router_ping")
+        if is_real_sm and _state_snapshot(router_sm) != before_snapshot:
+            _save_persisted_state(_state_file_path(config), router_sm)
+            before_snapshot = _state_snapshot(router_sm)
+
     # 最新サイクルのオンライン状態を Notifier アダプタへ反映（外部不通時の通常通知を非同期保留）
     for sm in (router_sm, upstream_sm):
         notify_fn = getattr(sm, "notify", None)
@@ -882,7 +904,10 @@ def run_cycle(
     conn = None if external_ok else nm_connectivity()
 
     upstream_sm.tick(router_ok, external_ok, nm_connectivity=conn)
-    router_sm.tick(router_ok, external_ok, connectivity=conn)
+    if partial_upstream_ok and "partial_upstream_ok" in inspect.signature(router_sm.tick).parameters:
+        router_sm.tick(router_ok, external_ok, connectivity=conn, partial_upstream_ok=True)
+    else:
+        router_sm.tick(router_ok, external_ok, connectivity=conn)
 
     if quality_evaluator is not None and icmp_probe_results:
         suppress_quality = _should_suppress_quality(
@@ -992,6 +1017,8 @@ def _maybe_send_daily_report(
     *,
     now_time: Optional[dtime] = None,
     precomputed_ping_stats: Optional[dict] = None,
+    retry_state: Optional[dict[str, Any]] = None,
+    max_retries: int = 3,
 ) -> date:
     """日付が進んでおり、かつ送信時刻（daily_report_time）に到達していれば
     前日の安定レポートを生成・通知し、新しい日付を返す。"""
@@ -1031,26 +1058,52 @@ def _maybe_send_daily_report(
             reboot_count=reboot_stats["today"],
             quality_stats=quality_stats,
         )
-        result = notifier.send(msg, force=True)
-        delivered = result is not False
         total_cycles = int(ping_stats.get("total_cycles", 0))
         router_fail = int(ping_stats.get("router_false", 0))
         external_fail = int(ping_stats.get("external_false", 0))
         router_ok_count = max(0, total_cycles - router_fail)
         external_ok_count = max(0, total_cycles - external_fail)
+        report_payload = {
+            "date": report_date.isoformat(),
+            "report_date": report_date.isoformat(),
+            "reboot_count": reboot_stats["today"],
+            "router_ok": router_ok_count,
+            "router_fail": router_fail,
+            "external_ok": external_ok_count,
+            "external_fail": external_fail,
+            "router_success_rate": calc_success_rate(total_cycles, router_fail),
+            "external_success_rate": calc_success_rate(total_cycles, external_fail),
+            **ping_stats,
+        }
+
+        delivered_logged = {"done": False}
+
+        def _on_pending_delivered() -> None:
+            if delivered_logged["done"]:
+                return
+            delivered_logged["done"] = True
+            try:
+                jlog.log_event(
+                    "daily_stability_report",
+                    delivered=True,
+                    redelivered=True,
+                    **report_payload,
+                )
+            except Exception as exc:
+                syslog.warning("failed to log redelivered daily report: %s", exc)
+
+        send_params = inspect.signature(notifier.send).parameters
+        if "on_delivered" in send_params:
+            result = notifier.send(msg, force=True, on_delivered=_on_pending_delivered)
+        else:
+            result = notifier.send(msg, force=True)
+        delivered = result is not False
+        if delivered:
+            delivered_logged["done"] = True
         jlog.log_event(
             "daily_stability_report",
-            date=report_date.isoformat(),
-            report_date=report_date.isoformat(),
-            reboot_count=reboot_stats["today"],
             delivered=delivered,
-            router_ok=router_ok_count,
-            router_fail=router_fail,
-            external_ok=external_ok_count,
-            external_fail=external_fail,
-            router_success_rate=calc_success_rate(total_cycles, router_fail),
-            external_success_rate=calc_success_rate(total_cycles, external_fail),
-            **ping_stats,
+            **report_payload,
         )
         if delivered:
             syslog.info("daily report: %s", msg)
@@ -1059,6 +1112,9 @@ def _maybe_send_daily_report(
                 "daily report delivery failed (queued for retry): %s",
                 report_date.isoformat(),
             )
+        if retry_state is not None:
+            retry_state.clear()
+        return today
     except Exception as exc:
         syslog.exception("failed to generate or send daily stability report")
         jlog.log_event(
@@ -1067,8 +1123,14 @@ def _maybe_send_daily_report(
             error_type=type(exc).__name__,
             error=str(exc),
         )
-
-    return today
+        if retry_state is not None and max_retries > 1:
+            key = report_date.isoformat()
+            attempts = int(retry_state.get(key, 0)) + 1
+            retry_state[key] = attempts
+            if attempts < max_retries:
+                return report_date
+            retry_state.clear()
+        return today
 
 
 def _check_missed_daily_report_on_startup(
@@ -1254,13 +1316,26 @@ def main(argv: Optional[list[str]] = None) -> int:
         if router_sm.last_reboot_time is None:
             _restore_reboot_lock_on_startup(config, router_sm)
         if startup_ensure_on_failed:
-            router_sm.relay_stuck_off = True
-            jlog.log_event("startup_ensure_on_failed_marked_stuck_off")
-            _save_persisted_state(state_path, router_sm)
-            notifier.send(format_relay_stuck_off_detected(), urgent=True)
+            # HA 起動待ち・一時不通で誤って「電源 OFF 放置」と誤認しないよう、まずルーターへの Ping を確認する
+            router_alive = False
+            try:
+                router_alive, _ = ping_with_rtt(config.ping_targets.router_lan_ip, timeout=2)
+            except Exception:
+                router_alive = False
+            if router_alive:
+                router_sm.relay_stuck_off = False
+                jlog.log_event("startup_ensure_on_failed_router_alive")
+                _save_persisted_state(state_path, router_sm)
+            else:
+                router_sm.relay_stuck_off = True
+                jlog.log_event("startup_ensure_on_failed_marked_stuck_off")
+                _save_persisted_state(state_path, router_sm)
+                notifier.send(format_relay_stuck_off_detected(), urgent=True)
         elif router_sm.relay_stuck_off:
-            jlog.log_event("startup_restored_stuck_off_notifying")
-            notifier.send(format_relay_stuck_off_detected(), urgent=True)
+            # 起動直前の relay.ensure_on() が成功しているため、永続化されていた relay_stuck_off は解消済み
+            router_sm.relay_stuck_off = False
+            jlog.log_event("relay_stuck_off_recovered", source="startup_ensure_on")
+            _save_persisted_state(state_path, router_sm)
 
         upstream_sm = UpstreamStateMachine.from_config(
             config,
@@ -1317,6 +1392,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         next_tick = time.monotonic() + config.interval_seconds
         next_maintenance = time.monotonic() + _MAINTENANCE_INTERVAL_SECONDS
         next_vacuum = time.monotonic() + 86400.0
+        daily_report_retry_state: dict[str, Any] = {}
         while not stop_event.is_set():
             now_dt = datetime.now().astimezone()
             _report_date = _maybe_send_daily_report(
@@ -1326,6 +1402,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 _report_date,
                 now_dt.date(),
                 now_time=now_dt.time(),
+                retry_state=daily_report_retry_state,
             )
 
             try:
@@ -1384,9 +1461,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 sig_name = str(received_signum)
             syslog.info("received %s; shutting down", sig_name)
 
-        if router_sm is not None and router_sm.relay_stuck_off:
+        if (
+            router_sm is not None
+            and router_sm.relay_stuck_off
+            and not getattr(router_sm, "last_power_cycle_on_recovery_failed", False)
+        ):
             syslog.warning("shutting down with relay_stuck_off=True; attempting final ensure_on()")
-            if not router_sm.try_recover_stuck_off():
+            if not router_sm.try_recover_stuck_off(max_retries=1):
                 syslog.error("final ensure_on() before shutdown failed; plug may remain OFF")
                 if notifier is not None:
                     notifier.send(format_relay_stuck_off_detected(), urgent=True)
@@ -1410,7 +1491,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 syslog.debug("notifier.close failed: %s", exc)
         if quality_scheduler is not None:
             try:
-                quality_scheduler.close(wait=False)
+                quality_scheduler.close(wait=False, timeout=5.0)
             except Exception as exc:
                 syslog.debug("quality_scheduler.close failed: %s", exc)
         if store is not None:

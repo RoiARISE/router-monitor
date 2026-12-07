@@ -281,7 +281,15 @@ def test_validation_rejects_invalid_ha_quiet_hours_and_upstream_combo():
         assert cfg.arp.enabled is False
         assert cfg.logging.events_max_bytes == 10 * 1024 * 1024
         assert cfg.logging.events_backup_count == 5
-        assert cfg.notify.misskey_visibility == "specified"
+        assert cfg.notify.misskey_visibility == "home"
+
+        bad_combo = (
+            VALID_YAML.replace("request_timeout_seconds: 10", "request_timeout_seconds: 120")
+            .replace("retries: 3", "retries: 10")
+            .replace("off_duration_seconds: 30", "off_duration_seconds: 600")
+        )
+        with pytest.raises(ValueError, match="安全上限"):
+            load_config(_write(tmp, "bad_combo.yaml", bad_combo), env_path)
 
         bad_vis = VALID_YAML.replace("misskey_enabled: false", "misskey_enabled: false\n  misskey_visibility: 'friends'")
         with pytest.raises(ValueError, match="misskey_visibility"):

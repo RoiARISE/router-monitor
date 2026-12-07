@@ -192,3 +192,27 @@ def test_final_state_not_on_returns_1(capsys):
     captured = capsys.readouterr()
     assert "'off'" in captured.err
     mock_relay.close.assert_called_once()
+
+
+def test_manual_relay_test_refuses_when_monitor_lock_held(tmp_path, capsys):
+    import fcntl
+    import os
+
+    cfg = _dummy_config()
+    cfg.logging = SimpleNamespace(events_path=str(tmp_path / "events.jsonl"))
+    lock_path = tmp_path / ".router-monitor.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    fp = os.fdopen(fd, "r+", encoding="utf-8")
+    fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        with (
+            patch("manual_relay_test.load_config", return_value=cfg),
+            patch("manual_relay_test.RelayController.from_config") as mock_from_cfg,
+        ):
+            rc = manual_relay_test.main(["--off-duration", "10", "--yes"])
+        assert rc == 1
+        mock_from_cfg.assert_not_called()
+        assert "稼働中" in capsys.readouterr().err
+    finally:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        fp.close()
