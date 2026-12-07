@@ -1330,4 +1330,65 @@ def test_dashboard_server_connection_limit_rejects_before_spawning_thread(tmp_pa
         srv.server_close()
 
 
+def test_resolve_auth_config_require_auth_enforces_on_loopback(monkeypatch):
+    monkeypatch.delenv("DASHBOARD_BASIC_AUTH", raising=False)
+    monkeypatch.delenv("DASHBOARD_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("DASHBOARD_REQUIRE_AUTH", raising=False)
+
+    with pytest.raises(ValueError, match="認証必須モード"):
+        dashboard.resolve_auth_config("127.0.0.1", require_auth=True, allow_insecure_no_auth=True)
+
+    monkeypatch.setenv("DASHBOARD_REQUIRE_AUTH", "1")
+    with pytest.raises(ValueError, match="認証必須モード"):
+        dashboard.resolve_auth_config("127.0.0.1")
+
+    basic, token = dashboard.resolve_auth_config(
+        "127.0.0.1", basic_auth="admin:Str0ng-R4nd0m-Pass!", require_auth=True
+    )
+    assert basic == "admin:Str0ng-R4nd0m-Pass!"
+    assert token is None
+
+
+def test_dashboard_rejects_get_and_head_with_request_body_headers(tmp_path, monkeypatch):
+    import http.client
+
+    monkeypatch.delenv("DASHBOARD_BASIC_AUTH", raising=False)
+    monkeypatch.delenv("DASHBOARD_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("DASHBOARD_REQUIRE_AUTH", raising=False)
+    cfg = make_config(tmp_path)
+    server, port, thread = _start_server(cfg)
+    try:
+        conn1 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn1.request(
+                "GET",
+                "/",
+                body=b"hello",
+                headers={"Host": f"127.0.0.1:{port}", "Content-Length": "5"},
+            )
+            r1 = conn1.getresponse()
+            assert r1.status == 400
+            assert (r1.getheader("Connection") or "").lower() == "close"
+            r1.read()
+        finally:
+            conn1.close()
+
+        conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn2.request(
+                "HEAD",
+                "/",
+                headers={"Host": f"127.0.0.1:{port}", "Transfer-Encoding": "chunked"},
+            )
+            r2 = conn2.getresponse()
+            assert r2.status == 400
+            assert (r2.getheader("Connection") or "").lower() == "close"
+            r2.read()
+        finally:
+            conn2.close()
+    finally:
+        _stop_server(server, thread)
+
+
+
 

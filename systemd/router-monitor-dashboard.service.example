@@ -18,6 +18,7 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=/path/to/router-monitor/.venv/bin/python3 /path/to/router-monitor/dashboard.py \
     --host 127.0.0.1 \
     --port 8089 \
+    --require-auth \
     --config /path/to/router-monitor/config.yaml \
     --env /dev/null
 

@@ -301,15 +301,23 @@ def resolve_auth_config(
     basic_auth: Any = _UNSET,
     auth_token: Any = _UNSET,
     allow_insecure_no_auth: bool = False,
+    require_auth: bool = False,
 ) -> Tuple[Optional[str], Optional[str]]:
     """
     認証設定を解決・検証する。
-    - ループバックバインド時は既定無認証（環境変数設定時は有効化）。
+    - ループバックバインド時は既定無認証（環境変数設定時、または require_auth=True /
+      DASHBOARD_REQUIRE_AUTH=1 指定時は認証必須）。
     - 非ループバックバインド時は DASHBOARD_BASIC_AUTH または DASHBOARD_AUTH_TOKEN が必須。
       未設定時は allow_insecure_no_auth=True でない限り ValueError を送出する。
     """
     raw_basic = os.environ.get("DASHBOARD_BASIC_AUTH", "") if basic_auth is _UNSET else (basic_auth or "")
     raw_token = os.environ.get("DASHBOARD_AUTH_TOKEN", "") if auth_token is _UNSET else (auth_token or "")
+    env_require_auth = os.environ.get("DASHBOARD_REQUIRE_AUTH", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    effective_require_auth = bool(require_auth or env_require_auth)
 
     basic_val: Optional[str] = raw_basic if raw_basic else None
     token_val: Optional[str] = raw_token.strip() if raw_token and raw_token.strip() else None
@@ -330,6 +338,12 @@ def resolve_auth_config(
         raise ValueError(
             "DASHBOARD_AUTH_TOKEN にテンプレート／ダミーのトークンは使用できません。"
             "ランダムなトークンへ変更してください。"
+        )
+
+    if effective_require_auth and basic_val is None and token_val is None:
+        raise ValueError(
+            "認証必須モード (--require-auth / DASHBOARD_REQUIRE_AUTH=1) が有効ですが、"
+            "DASHBOARD_BASIC_AUTH または DASHBOARD_AUTH_TOKEN が設定されていません。"
         )
 
     if not is_loopback_host(host) and basic_val is None and token_val is None:
@@ -595,6 +609,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            # HTTP/1.1 Keep-Alive 下でのリクエストスマグリング防止: GET/HEAD のボディ付きリクエストを拒否して切断
+            has_te = self.headers.get("Transfer-Encoding") is not None
+            raw_cl = self.headers.get("Content-Length")
+            has_nonzero_cl = False
+            if raw_cl is not None:
+                cl_str = raw_cl.strip()
+                if not cl_str.isdigit() or int(cl_str) > 0:
+                    has_nonzero_cl = True
+            if has_te or has_nonzero_cl:
+                self.close_connection = True
+                logger.warning("Rejected GET/HEAD request with body headers on %s", self.path)
+                self._send_json(
+                    {"error": "request body not allowed for GET/HEAD"},
+                    status=400,
+                    extra_headers={"Connection": "close"},
+                    enable_compression=False,
+                )
+                return
+
             host_header = self.headers.get("Host")
             if not is_host_allowed(
                 host_header,
@@ -851,6 +884,7 @@ def create_server(
     basic_auth: Any = _UNSET,
     auth_token: Any = _UNSET,
     allow_insecure_no_auth: bool = False,
+    require_auth: bool = False,
     allowed_hosts: Any = _UNSET,
     max_concurrent: int = DEFAULT_MAX_CONCURRENT,
     cache_size: int = DEFAULT_CACHE_SIZE,
@@ -861,6 +895,7 @@ def create_server(
         basic_auth=basic_auth,
         auth_token=auth_token,
         allow_insecure_no_auth=allow_insecure_no_auth,
+        require_auth=require_auth,
     )
 
     explicit_hosts: Optional[Iterable[str]]
@@ -903,6 +938,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="非ループバックバインド時に認証なしでの起動を明示的に許可する（非推奨）",
     )
+    parser.add_argument(
+        "--require-auth",
+        action="store_true",
+        help="ループバックバインド時でも DASHBOARD_BASIC_AUTH / DASHBOARD_AUTH_TOKEN を必須化する（外部プロキシ向け）",
+    )
     add_config_args(parser)
     args = parser.parse_args(argv)
 
@@ -918,6 +958,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.port,
             config,
             allow_insecure_no_auth=args.allow_insecure_no_auth,
+            require_auth=args.require_auth,
         )
     except (ValueError, OSError) as e:
         print(f"起動エラー: {e}", file=sys.stderr)
