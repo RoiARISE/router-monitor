@@ -276,7 +276,11 @@ def test_assert_snapshot_sanitized_detects_leaks(tmp_path: Path) -> None:
         "100.64.1.2",
         "100.127.0.1",
         "::1",
+        "::",
+        "0::1",
+        "::0001",
         "0:0:0:0:0:0:0:1",
+        "0:0:0:0:0:ffff:c0a8:0101",
         "::ffff:7f00:1",
         "fe80::1",
         "fd12:3456:789a::1",
@@ -612,3 +616,26 @@ storage:
     )
     assert rc == 0
     assert len(pushed) == 1
+
+
+def test_collect_forbidden_values_fails_closed_when_wan_ip_db_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from router_monitor.config import QualityMonitorConfig, WanIpQualityConfig
+
+    db_path = tmp_path / "monitor.db"
+    db_path.write_bytes(b"corrupt")
+    cfg = make_config(
+        tmp_path,
+        storage=StorageConfig(enabled=True, sqlite_path=str(db_path)),
+        quality_monitor=QualityMonitorConfig(wan_ip=WanIpQualityConfig(enabled=True)),
+    )
+
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise OSError("database locked")
+
+    monkeypatch.setattr("router_monitor.public_snapshot.SqliteStore", _boom)
+    with pytest.raises(RuntimeError, match="WAN IP"):
+        collect_forbidden_values(cfg)
+

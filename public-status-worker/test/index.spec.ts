@@ -95,6 +95,7 @@ async function putSnapshot(
 describe("router-monitor-public-status worker", () => {
   beforeEach(async () => {
     await env.STATUS_KV.delete("snapshot:latest");
+    await caches.default.delete("https://status-3.5mbps.net/api/public/status");
     // Ensure PUSH_TOKEN is set for tests unless overridden
     (env as { PUSH_TOKEN?: string }).PUSH_TOKEN = TEST_TOKEN;
   });
@@ -187,7 +188,7 @@ describe("router-monitor-public-status worker", () => {
     expect(res3.status).toBe(400);
   });
 
-  it("rejects RFC1918, CGNAT, loopback, link-local, unspecified, and IPv6 restricted literals with 400", async () => {
+  it("rejects RFC1918, CGNAT, loopback, link-local, unspecified, IPv6, and global IP literals with 400", async () => {
     for (const ip of [
       "0.0.0.0",
       "192.168.1.1",
@@ -197,12 +198,18 @@ describe("router-monitor-public-status worker", () => {
       "127.0.0.1",
       "127.255.0.1",
       "169.254.169.254",
+      "203.0.113.10",
+      "::",
       "::1",
+      "0::1",
+      "::0001",
       "0:0:0:0:0:0:0:1",
+      "0:0:0:0:0:ffff:c0a8:0101",
       "::ffff:127.0.0.1",
       "::ffff:7f00:1",
       "fe80::1",
       "fd12:3456:789a::1",
+      "2001:db8::1",
     ]) {
       const payload = makeValidSnapshot({
         status: { monitor_state: `ok via ${ip}` },
@@ -210,6 +217,17 @@ describe("router-monitor-public-status worker", () => {
       const res = await putSnapshot(payload);
       expect(res.status).toBe(400);
     }
+  });
+
+  it("rejects deeply nested JSON payloads with 400 instead of crashing with 500", async () => {
+    let deep: Record<string, unknown> = { leaf: "ok" };
+    for (let i = 0; i < 25; i++) {
+      deep = { child: deep };
+    }
+    const res = await putSnapshot(makeValidSnapshot({ status: deep }));
+    expect(res.status).toBe(400);
+    const body = await res.json<{ error: string }>();
+    expect(body.error).toContain("nesting depth");
   });
 
   it("accepts valid PUT and serves GET/HEAD /api/public/status with ETag and 304", async () => {
@@ -296,6 +314,7 @@ describe("router-monitor-public-status worker", () => {
     await env.STATUS_KV.put("snapshot:latest", JSON.stringify(makeValidSnapshot({ push_interval_seconds: 180 })), {
       metadata: { received_at: twentyMinutesAgo },
     });
+    await caches.default.delete("https://status-3.5mbps.net/api/public/status");
     const staleRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status");
     expect(staleRes.status).toBe(200);
     const staleBody = await staleRes.json<{ stale: boolean; age_seconds: number }>();
@@ -304,11 +323,40 @@ describe("router-monitor-public-status worker", () => {
 
     // Legacy KV entry without metadata falls back to generated_at
     await env.STATUS_KV.put("snapshot:latest", JSON.stringify(skewedSnap));
+    await caches.default.delete("https://status-3.5mbps.net/api/public/status");
     const legacyRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status");
     expect(legacyRes.status).toBe(200);
     const legacyBody = await legacyRes.json<{ stale: boolean; age_seconds: number }>();
     expect(legacyBody.stale).toBe(true);
     expect(legacyBody.age_seconds).toBeGreaterThanOrEqual(1190);
+  });
+
+  it("caches GET /api/public/status at edge across query strings and purges cache on PUT", async () => {
+    const snap1 = makeValidSnapshot({ status: { monitor_state: "ok" } });
+    expect((await putSnapshot(snap1)).status).toBe(200);
+
+    const firstRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status");
+    expect(firstRes.status).toBe(200);
+    const firstEtag = firstRes.headers.get("ETag")!;
+
+    // Delete KV underneath: cached edge response should still serve 200 (even with query bust) and 304
+    await env.STATUS_KV.delete("snapshot:latest");
+    const cachedRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status?bust=123");
+    expect(cachedRes.status).toBe(200);
+    expect(cachedRes.headers.get("ETag")).toBe(firstEtag);
+
+    const cached304 = await SELF.fetch("https://status-3.5mbps.net/api/public/status", {
+      headers: { "If-None-Match": `W/${firstEtag}` },
+    });
+    expect(cached304.status).toBe(304);
+
+    // New PUT must purge edge cache so next GET serves fresh snapshot
+    const snap2 = makeValidSnapshot({ status: { monitor_state: "degraded" } });
+    expect((await putSnapshot(snap2)).status).toBe(200);
+    const updatedRes = await SELF.fetch("https://status-3.5mbps.net/api/public/status");
+    expect(updatedRes.status).toBe(200);
+    const updatedBody = await updatedRes.json<{ status: { monitor_state: string } }>();
+    expect(updatedBody.status.monitor_state).toBe("degraded");
   });
 
   it("serves static HTML with security headers on /", async () => {

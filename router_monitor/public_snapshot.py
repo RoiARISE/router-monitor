@@ -12,6 +12,7 @@ import ipaddress
 import json
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
@@ -83,14 +84,14 @@ INCIDENT_KIND_LABELS: Dict[str, str] = {
 }
 DEFAULT_INCIDENT_LABEL = "回線品質イベント"
 
-# プライベート / CGNAT / リンクローカル / ULA / ループバック / 射影IPv6 検出用パターン
+# プライベート / CGNAT / リンクローカル / ULA / ループバック / 未指定 / 射影IPv6 検出用パターン
 _IPV4_CANDIDATE_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _IPV6_CANDIDATE_RE = re.compile(
     r"(?<![0-9a-fA-F:])(?:"
-    r"(?:fe80|f[cd][0-9a-fA-F]{2}):[0-9a-fA-F:]*(?<![:])"
-    r"|::1"
-    r"|(?:0{1,4}:){7}0{0,3}1"
-    r"|::ffff:(?:[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,4}|(?:\d{1,3}\.){3}\d{1,3})"
+    r"(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}"
+    r"|(?:[0-9a-fA-F]{1,4}:){6}(?:\d{1,3}\.){3}\d{1,3}"
+    r"|(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?::"
+    r"(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?(?::(?:\d{1,3}\.){3}\d{1,3})?"
     r")(?![0-9a-fA-F:])",
     re.IGNORECASE,
 )
@@ -290,6 +291,9 @@ def collect_forbidden_values(config: Config) -> List[str]:
 
     st = config.storage
     if st.enabled and st.sqlite_path:
+        db_file = Path(st.sqlite_path)
+        wan_ip_cfg = getattr(getattr(config, "quality_monitor", None), "wan_ip", None)
+        wan_ip_enabled = bool(wan_ip_cfg and getattr(wan_ip_cfg, "enabled", False))
         try:
             store = SqliteStore(st.sqlite_path, read_only=True)
             try:
@@ -302,9 +306,12 @@ def collect_forbidden_values(config: Config) -> List[str]:
                     _add(row.get("previous_ip"))
             finally:
                 store.close()
-        except Exception:
-            # DB 未作成時などは無視し、静的検査のみ続行する
-            pass
+        except Exception as exc:
+            if wan_ip_enabled and db_file.exists():
+                raise RuntimeError(
+                    f"WAN IP 履歴の検証用読み取りに失敗しました ({db_file}): {exc}"
+                ) from exc
+            # DB 未作成時や wan_ip 無効時は静的検査のみ続行する
 
     return sorted(values)
 

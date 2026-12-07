@@ -1,6 +1,7 @@
 const KV_KEY = "snapshot:latest";
 const MAX_BODY_BYTES = 262_144; // 256 KB
 const KV_CACHE_TTL_SECONDS = 60;
+const MAX_JSON_DEPTH = 16;
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set([
   "schema_version",
@@ -31,18 +32,11 @@ const FORBIDDEN_KEYS = new Set([
   "address",
 ]);
 
-const PRIVATE_IP_PATTERNS: RegExp[] = [
-  /(?<![.\d])0\.(?:\d{1,3}\.){2}\d{1,3}(?![.\d])/,
-  /(?<![.\d])10\.(?:\d{1,3}\.){2}\d{1,3}(?![.\d])/,
-  /(?<![.\d])127\.(?:\d{1,3}\.){2}\d{1,3}(?![.\d])/,
-  /(?<![.\d])169\.254\.\d{1,3}\.\d{1,3}(?![.\d])/,
-  /(?<![.\d])172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(?![.\d])/,
-  /(?<![.\d])192\.168\.\d{1,3}\.\d{1,3}(?![.\d])/,
-  /(?<![.\d])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?![.\d])/,
-  /(?<![0-9a-fA-F:])(?:fe80|f[cd][0-9a-fA-F]{2}):[0-9a-fA-F:]*(?![0-9a-fA-F:])/i,
-  /(?<![0-9a-fA-F:])::(?:1|ffff:(?:[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,4}|(?:\d{1,3}\.){3}\d{1,3}))(?![0-9a-fA-F:])/i,
-  /(?<![0-9a-fA-F:])(?:0{1,4}:){7}0{0,3}1(?![0-9a-fA-F:])/,
-];
+const IPV4_LITERAL_RE =
+  /(?<![.\d])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![.\d])/;
+
+const IPV6_CANDIDATE_RE =
+  /(?<![0-9a-fA-F:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){6}(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?(?::(?:\d{1,3}\.){3}\d{1,3})?)(?![0-9a-fA-F:])/g;
 
 const CSP_HEADER =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'";
@@ -174,10 +168,62 @@ async function readBoundedUtf8Body(
   }
 }
 
-function findForbiddenKey(value: unknown, path = "$"): string | null {
+function isValidIpv6Literal(candidate: string): boolean {
+  if (candidate === "::") return true;
+  const doubleColonParts = candidate.split("::");
+  if (doubleColonParts.length > 2) return false;
+
+  const hasCompression = doubleColonParts.length === 2;
+  const leftGroups = doubleColonParts[0] ? doubleColonParts[0].split(":") : [];
+  const rightGroups = hasCompression && doubleColonParts[1] ? doubleColonParts[1].split(":") : [];
+
+  const allGroups = [...leftGroups, ...rightGroups];
+  if (allGroups.length === 0) return hasCompression;
+
+  let groupCount = 0;
+  for (let i = 0; i < allGroups.length; i++) {
+    const group = allGroups[i];
+    const isLast = i === allGroups.length - 1;
+    if (isLast && group.includes(".")) {
+      if (!IPV4_LITERAL_RE.test(group)) return false;
+      groupCount += 2;
+    } else if (/^[0-9a-fA-F]{1,4}$/.test(group)) {
+      groupCount += 1;
+    } else {
+      return false;
+    }
+  }
+
+  return hasCompression ? groupCount < 8 : groupCount === 8;
+}
+
+function containsIpLiteral(text: string): boolean {
+  if (IPV4_LITERAL_RE.test(text)) {
+    return true;
+  }
+  IPV6_CANDIDATE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = IPV6_CANDIDATE_RE.exec(text)) !== null) {
+    if (isValidIpv6Literal(match[0])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function inspectSnapshotTree(value: unknown, path = "$", depth = 0): string | null {
+  if (depth > MAX_JSON_DEPTH) {
+    return `snapshot exceeds maximum nesting depth (${MAX_JSON_DEPTH}) at ${path}`;
+  }
+  if (typeof value === "string") {
+    if (containsIpLiteral(value)) {
+      return "private or restricted IP literal detected in payload";
+    }
+    return null;
+  }
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
-      const hit = findForbiddenKey(value[i], `${path}[${i}]`);
+      const hit = inspectSnapshotTree(value[i], `${path}[${i}]`, depth + 1);
       if (hit) return hit;
     }
     return null;
@@ -185,9 +231,12 @@ function findForbiddenKey(value: unknown, path = "$"): string | null {
   if (isPlainObject(value)) {
     for (const [key, val] of Object.entries(value)) {
       if (FORBIDDEN_KEYS.has(key.toLowerCase())) {
-        return `${path}.${key}`;
+        return `forbidden key detected at ${path}.${key}`;
       }
-      const hit = findForbiddenKey(val, `${path}.${key}`);
+      if (containsIpLiteral(key)) {
+        return "private or restricted IP literal detected in payload";
+      }
+      const hit = inspectSnapshotTree(val, `${path}.${key}`, depth + 1);
       if (hit) return hit;
     }
   }
@@ -236,17 +285,12 @@ function validateSnapshot(raw: unknown): { ok: true; snapshot: PublicSnapshot; n
     return { ok: false, error: "status, quality, and history must be objects" };
   }
 
-  const forbiddenPath = findForbiddenKey(raw);
-  if (forbiddenPath) {
-    return { ok: false, error: `forbidden key detected at ${forbiddenPath}` };
+  const treeError = inspectSnapshotTree(raw);
+  if (treeError) {
+    return { ok: false, error: treeError };
   }
 
   const normalized = JSON.stringify(raw);
-  for (const pattern of PRIVATE_IP_PATTERNS) {
-    if (pattern.test(normalized)) {
-      return { ok: false, error: "private or restricted IP literal detected in payload" };
-    }
-  }
 
   if (new TextEncoder().encode(normalized).byteLength > MAX_BODY_BYTES) {
     return { ok: false, error: "normalized snapshot exceeds 256 KB limit" };
@@ -259,7 +303,23 @@ function validateSnapshot(raw: unknown): { ok: true; snapshot: PublicSnapshot; n
   };
 }
 
-async function handlePutSnapshot(request: Request, env: Env): Promise<Response> {
+function getPublicStatusCacheKey(requestUrl: string): Request {
+  const canonicalUrl = new URL("/api/public/status", requestUrl);
+  return new Request(canonicalUrl.toString(), { method: "GET" });
+}
+
+function getEdgeCache(): Cache | null {
+  if (typeof caches === "undefined" || !caches.default) {
+    return null;
+  }
+  return caches.default;
+}
+
+async function handlePutSnapshot(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext
+): Promise<Response> {
   const pushToken = env.PUSH_TOKEN;
   if (typeof pushToken !== "string" || pushToken.trim() === "") {
     logError("push token not configured");
@@ -308,6 +368,10 @@ async function handlePutSnapshot(request: Request, env: Env): Promise<Response> 
   await env.STATUS_KV.put(KV_KEY, validation.normalized, {
     metadata: { received_at: receivedAtIso } satisfies SnapshotKvMetadata,
   });
+  const edgeCache = getEdgeCache();
+  if (edgeCache) {
+    ctx.waitUntil(edgeCache.delete(getPublicStatusCacheKey(request.url)));
+  }
   const bytes = new TextEncoder().encode(validation.normalized).byteLength;
 
   logInfo("snapshot updated", {
@@ -329,8 +393,39 @@ async function handlePutSnapshot(request: Request, env: Env): Promise<Response> 
   );
 }
 
-async function handleGetPublicStatus(request: Request, env: Env): Promise<Response> {
+async function handleGetPublicStatus(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext
+): Promise<Response> {
   const method = request.method.toUpperCase();
+  const edgeCache = getEdgeCache();
+  const cacheKey = getPublicStatusCacheKey(request.url);
+
+  if (edgeCache) {
+    const cached = await edgeCache.match(cacheKey);
+    if (cached) {
+      const cachedEtag = cached.headers.get("ETag");
+      if (cachedEtag && matchesIfNoneMatch(request.headers.get("If-None-Match"), cachedEtag)) {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            ...SECURITY_HEADERS,
+            ETag: cachedEtag,
+            "Cache-Control": cached.headers.get("Cache-Control") ?? "public, max-age=60, stale-while-revalidate=120",
+          },
+        });
+      }
+      if (method === "HEAD") {
+        return new Response(null, {
+          status: cached.status,
+          headers: cached.headers,
+        });
+      }
+      return cached;
+    }
+  }
+
   const { value: raw, metadata } = await env.STATUS_KV.getWithMetadata<SnapshotKvMetadata>(KV_KEY, {
     type: "text",
     cacheTtl: KV_CACHE_TTL_SECONDS,
@@ -386,6 +481,23 @@ async function handleGetPublicStatus(request: Request, env: Env): Promise<Respon
     "Cache-Control": "public, max-age=60, stale-while-revalidate=120",
   };
 
+  const fullResponse = jsonResponse(
+    {
+      ...snapshot,
+      ...(receivedAt !== null ? { received_at: receivedAt } : {}),
+      server_time: new Date(nowMs).toISOString(),
+      age_seconds: ageSeconds,
+      stale,
+    },
+    200,
+    cacheHeaders,
+    "GET"
+  );
+
+  if (edgeCache) {
+    ctx.waitUntil(edgeCache.put(cacheKey, fullResponse.clone()));
+  }
+
   if (matchesIfNoneMatch(request.headers.get("If-None-Match"), etag)) {
     return new Response(null, {
       status: 304,
@@ -396,18 +508,14 @@ async function handleGetPublicStatus(request: Request, env: Env): Promise<Respon
     });
   }
 
-  return jsonResponse(
-    {
-      ...snapshot,
-      ...(receivedAt !== null ? { received_at: receivedAt } : {}),
-      server_time: new Date(nowMs).toISOString(),
-      age_seconds: ageSeconds,
-      stale,
-    },
-    200,
-    cacheHeaders,
-    method
-  );
+  if (method === "HEAD") {
+    return new Response(null, {
+      status: 200,
+      headers: fullResponse.headers,
+    });
+  }
+
+  return fullResponse;
 }
 
 async function handleAssetRequest(request: Request, env: Env): Promise<Response> {
@@ -430,7 +538,7 @@ async function handleAssetRequest(request: Request, env: Env): Promise<Response>
 }
 
 export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(request.url);
       const method = request.method.toUpperCase();
@@ -439,14 +547,14 @@ export default {
         if (method !== "PUT") {
           return jsonResponse({ error: "method not allowed" }, 405, { Allow: "PUT" }, method);
         }
-        return await handlePutSnapshot(request, env);
+        return await handlePutSnapshot(request, env, ctx);
       }
 
       if (url.pathname === "/api/public/status") {
         if (method !== "GET" && method !== "HEAD") {
           return jsonResponse({ error: "method not allowed" }, 405, { Allow: "GET, HEAD" }, method);
         }
-        return await handleGetPublicStatus(request, env);
+        return await handleGetPublicStatus(request, env, ctx);
       }
 
       if (url.pathname.startsWith("/api/")) {
