@@ -349,7 +349,11 @@ class DashboardService:
         ping_key = ("summary_ping", date_str, events_fp)
         hit, ping = self.cache.get(ping_key)
         if not hit:
-            ping = get_daily_ping_stats(self.config.logging.events_path, target_dt)
+            ping = get_daily_ping_stats(
+                self.config.logging.events_path,
+                target_dt,
+                state_events_path=self.config.logging.state_events_path,
+            )
             self.cache.set(ping_key, ping)
 
         reboot_key = ("summary_reboot", date_str, reboots_fp)

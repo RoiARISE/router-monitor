@@ -148,7 +148,11 @@ def cmd_summary(
     uc = resolve_use_color() if use_color is None else use_color
     ref_now = datetime.now().astimezone() if now is None else now
     reboot = get_reboot_stats(config.logging.reboots_path, ref_now)
-    ping = get_daily_ping_stats(config.logging.events_path, ref_now)
+    ping = get_daily_ping_stats(
+        config.logging.events_path,
+        ref_now,
+        state_events_path=config.logging.state_events_path,
+    )
 
     if as_json:
         payload = {
@@ -245,7 +249,11 @@ def cmd_date_report(
         )
         return 2
 
-    ping = get_daily_ping_stats(config.logging.events_path, dt)
+    ping = get_daily_ping_stats(
+        config.logging.events_path,
+        dt,
+        state_events_path=config.logging.state_events_path,
+    )
     reboot = get_reboot_stats(config.logging.reboots_path, dt)
     quality_stats = None
     storage_cfg = getattr(config, "storage", None)
@@ -588,7 +596,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_date_report(config, args.date, use_color=uc, as_json=args.as_json)
         if args.reboots:
             return cmd_reboots(config, limit=args.limit, use_color=uc, as_json=args.as_json)
-        if args.events is not None or args.important or args.event is not None:
+        if (
+            args.events is not None
+            or args.important
+            or args.event is not None
+            or args.all
+            or args.limit is not None
+        ):
             ev_limit = args.events if args.events is not None else (
                 args.limit if args.limit is not None else DEFAULT_EVENTS_LIMIT
             )

@@ -17,7 +17,7 @@
   - 静的しきい値＋連続回数（ヒステリシス）で品質悪化・復旧を判定し、ルーター障害・外部全断・NIC リンクダウン中の**根本原因によるアラート抑制**で通知ストームを防止します。
 - **自動復旧・電源制御 (Home Assistant連携)**
   - ネットワークの切断が設定されたしきい値（例：6回連続失敗）に達すると、Home Assistantを介してスマートプラグ（例: SwitchBot プラグミニ）をオフ・オンし、ルーターを強制再起動させます。
-  - `SIGTERM` / `SIGINT` 受信時は実行中の電源サイクルが完了してから安全に終了するため、サービス停止時に電源 OFF のまま放置されません。
+  - `SIGTERM` / `SIGINT` 受信時は OFF 保持待機を中断して速やかに ON 復旧を完了し、終了時にも `relay_stuck_off` 状態なら最終 `ensure_on()` を試行してから安全に終了します。
 - **高度な状態管理 (ステートマシン)**
   - 再起動ループを防ぐための「再起動ロック（`reboot_lock_seconds`）」や、起動完了を待つ「クールダウン（`cooldown_seconds`）」、復旧の確実性を確認する「復旧検証（`verify_success_required`）」など、厳密なステートマシンで状態を管理します。最大リトライ回数を超えた場合は、再起動を一時停止して通知のみを行います。
 - **通知・レポート (Discord / Misskey)**
@@ -38,7 +38,7 @@
 | 必要なもの | 確認方法 | 備考 |
 |---|---|---|
 | **Linux OS** | `uname -s` | Ubuntu / Debian / Raspberry Pi OS 等の Linux 環境向け（`ping` オプション・`/sys/class/net`・`nmcli`・`arping`・`systemd` 等は Linux 前提。macOS / Windows は非対応） |
-| **Python 3.9 以上** | `python3 --version` | 3.9 未満の場合は [python.org](https://www.python.org/downloads/) からインストール |
+| **Python 3.10 以上** | `python3 --version` | 3.10 未満の場合は [python.org](https://www.python.org/downloads/) からインストール |
 | **Git**（任意） | `git --version` | リポジトリをクローンする場合のみ必要 |
 
 ### ハードウェア・サービス
@@ -98,7 +98,7 @@
 
 ## セットアップ手順
 
-本システムは Python 3.9+ で動作します。
+本システムは Python 3.10+ で動作します。
 
 ### 方法 1: セットアップスクリプトを使う
 
@@ -204,7 +204,7 @@ MISSKEY_INSTANCE_URL=
 | `storage.enabled` | SQLite ストレージを有効にするか（デフォルト `true`） |
 | `storage.sqlite_path` | SQLite DB ファイルパス（デフォルト `data/monitor.db`） |
 | `storage.raw_retention_days` | 生サンプル（`probe_samples`）の保持日数（デフォルト `30`、長期分はロールアップ保持） |
-| `storage.keep_jsonl_mirror` | 従来の JSONL ファイルへの併記を維持するか（デフォルト `true`） |
+| `storage.keep_jsonl_mirror` | 予約オプション（互換用・現在 JSONL 併記は常に有効です） |
 | `quality_monitor.icmp.*` | 複数パケット ICMP 設定（`count`, `interval_ms`, `external_v6`） |
 | `quality_monitor.dns.*` | DNS 解決監視設定（`enabled`, `interval_seconds`, `query_domain`, `check_router_dns`, `external_servers`, `timeout_seconds`） |
 | `quality_monitor.http.*` | HTTP/HTTPS 到達性監視設定（`enabled`, `interval_seconds`, `targets`, `timeout_seconds`） |
@@ -407,7 +407,7 @@ router --reboots
 ```bash
 cd ~/router_reboot_system/router-monitor
 .venv/bin/python3 dashboard.py                 # http://localhost:8088 で起動 (ローカル限定・無認証)
-DASHBOARD_AUTH_TOKEN="$(openssl rand -hex 24)" .venv/bin/python3 dashboard.py --host 0.0.0.0  # 同一LAN内の別端末から開く場合（認証必須）
+DASHBOARD_AUTH_TOKEN="$(openssl rand -hex 24)" .venv/bin/python3 dashboard.py --host 0.0.0.0  # API クライアント向け Bearer 認証（ブラウザ閲覧は下の Basic 認証を使用）
 DASHBOARD_BASIC_AUTH="admin:$(openssl rand -base64 24)" .venv/bin/python3 dashboard.py --host 0.0.0.0  # Basic 認証で公開する場合
 .venv/bin/python3 dashboard.py --port 9000     # ポートを変更する場合
 ```
@@ -608,7 +608,7 @@ quality_monitor:
 
 ### ダッシュボードの画面修正（`styles.css` / `app.js`）がブラウザに反映されない
 
-`dashboard.py` は起動時に静的アセットをメモリへキャッシュするため、UI ファイルを更新した後は稼働中のダッシュボードサービスを再起動してください（2 系統構成の場合は両方）：
+`dashboard.py` は `styles.css` / `app.js` / `index.html` のファイル更新（mtime / サイズ）を検知して自動で再読込します。反映されない場合はブラウザのスーパーリロード（`Ctrl+Shift+R`）を試し、必要に応じてダッシュボードサービスを再起動してください（2 系統構成の場合は両方）：
 
 ```bash
 sudo systemctl restart router-monitor-dashboard-local.service router-monitor-dashboard.service

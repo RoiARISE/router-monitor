@@ -87,7 +87,9 @@ CSP_POLICY = (
     "script-src 'self'; "
     "style-src 'self'; "
     "img-src 'self' data:; "
-    "connect-src 'self'"
+    "connect-src 'self'; "
+    "base-uri 'none'; "
+    "object-src 'none'"
 )
 
 _UNSET = object()
@@ -569,6 +571,8 @@ class DashboardServer(ThreadingHTTPServer):
 class DashboardHandler(BaseHTTPRequestHandler):
     timeout = 10
     protocol_version = "HTTP/1.1"
+    server_version = "router-monitor"
+    sys_version = ""
     _idle_keepalive: bool = False
     _head_only: bool = False
 

@@ -55,7 +55,7 @@ storage:
   enabled: true
   sqlite_path: "data/monitor.db"  # SQLite (journal_mode=DELETE) による品質メトリクス・インシデント保存先
   raw_retention_days: 30          # 生サンプル (probe_samples) の保持日数（長期分は時間/日次ロールアップで保持）
-  keep_jsonl_mirror: true         # events.jsonl / state_events.jsonl / reboots.jsonl への併記を維持
+  keep_jsonl_mirror: true         # 予約オプション（互換用・現在 JSONL 併記は常に有効）
 
 quality_monitor:
   # 回線品質監視はオプトインです（自動再起動トリガーは従来の ICMP 疎通断のみに厳格限定）。
