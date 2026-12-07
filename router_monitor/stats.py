@@ -182,14 +182,23 @@ def _extract_report_ping_stats(entry: dict) -> Optional[Dict[str, int]]:
     return None
 
 
-def _find_daily_report_stats(state_path: Path, date_str: str) -> Optional[Dict[str, int]]:
+def _find_daily_report_stats(
+    state_path: Path,
+    date_str: str,
+    *,
+    max_scan: int = 5000,
+) -> Optional[Dict[str, int]]:
     """`state_events.jsonl` 等から指定過去日の `daily_stability_report` 集計を高速検索する。"""
     if not state_path.exists() and not _collect_rotated_backups(state_path):
         return None
-    for entry in read_jsonl_reverse_iter(
-        state_path,
-        raw_filter=lambda b: b'"daily_stability_report"' in b,
+    for idx, entry in enumerate(
+        read_jsonl_reverse_iter(
+            state_path,
+            raw_filter=lambda b: b'"daily_stability_report"' in b,
+        )
     ):
+        if idx >= max_scan:
+            break
         if entry.get("event") != "daily_stability_report":
             continue
         if entry.get("date") != date_str and entry.get("report_date") != date_str:

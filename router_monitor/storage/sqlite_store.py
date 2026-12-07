@@ -6,14 +6,17 @@ WAL は使わず journal_mode=DELETE を使用する。読み取りは mode=ro U
 
 import dataclasses
 import json
+import logging
 import math
 import os
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 from urllib.parse import quote
+
+_log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 
@@ -44,19 +47,24 @@ CREATE TABLE IF NOT EXISTS incidents(
   resolved_at REAL, resolved_at_iso TEXT,
   kind TEXT NOT NULL, target TEXT NOT NULL, severity TEXT NOT NULL,
   peak_value REAL, summary TEXT);
+CREATE INDEX IF NOT EXISTS idx_incidents_started_at ON incidents(started_at);
+CREATE INDEX IF NOT EXISTS idx_incidents_resolved_at ON incidents(resolved_at);
 CREATE TABLE IF NOT EXISTS wan_ip_history(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   detected_at REAL NOT NULL, detected_at_iso TEXT NOT NULL,
   ip_version INTEGER NOT NULL, ip_address TEXT NOT NULL,
   previous_ip TEXT, source TEXT);
+CREATE INDEX IF NOT EXISTS idx_wan_ip_history_detected_at ON wan_ip_history(detected_at);
 CREATE TABLE IF NOT EXISTS reboots(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts REAL NOT NULL, ts_iso TEXT NOT NULL,
   attempt INTEGER, off_duration_seconds INTEGER, reason TEXT, extra_json TEXT);
+CREATE INDEX IF NOT EXISTS idx_reboots_ts ON reboots(ts);
 CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts REAL NOT NULL, ts_iso TEXT NOT NULL,
   event TEXT NOT NULL, fields_json TEXT);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 """
 
 _SAMPLE_COLS = (
@@ -253,6 +261,12 @@ class SqliteStore:
                     raise
                 try:
                     self._conn.execute("COMMIT")
+                except BaseException:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
                 finally:
                     self._tx_depth = 0
                 return result
@@ -271,6 +285,13 @@ class SqliteStore:
                 raise
             try:
                 self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            except BaseException:
+                try:
+                    self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except sqlite3.Error:
+                    pass
+                raise
             finally:
                 self._tx_depth -= 1
             return result
@@ -391,14 +412,28 @@ class SqliteStore:
         return self._query("SELECT * FROM wan_ip_history ORDER BY id DESC LIMIT ?", (limit,))
 
     # ---- rollups ----
-    def compute_hourly_rollups(self, since_ts: Optional[float] = None) -> int:
+    def compute_hourly_rollups(
+        self,
+        since_ts: Optional[float] = None,
+        until_ts: Optional[float] = None,
+    ) -> int:
         """Recompute hourly buckets (UTC-aligned epoch hours) from raw samples; returns bucket count."""
         start = 0 if since_ts is None else int(since_ts // 3600) * 3600
         def run() -> int:
             groups: Dict[Tuple[int, str, str], List[Tuple[Any, ...]]] = {}
-            for r in self._conn.execute(
+            if until_ts is not None:
+                cur = self._conn.execute(
                     "SELECT ts, probe_type, target, ok, latency_ms, loss_pct, jitter_ms "
-                    "FROM probe_samples WHERE ts >= ?", (start,)):
+                    "FROM probe_samples WHERE ts >= ? AND ts < ?",
+                    (start, float(until_ts)),
+                )
+            else:
+                cur = self._conn.execute(
+                    "SELECT ts, probe_type, target, ok, latency_ms, loss_pct, jitter_ms "
+                    "FROM probe_samples WHERE ts >= ?",
+                    (start,),
+                )
+            for r in cur:
                 groups.setdefault((int(r[0] // 3600) * 3600, r[1], r[2]), []).append(tuple(r[3:]))
             for key, rows in groups.items():
                 self._conn.execute(
@@ -409,16 +444,35 @@ class SqliteStore:
             return len(groups)
         return self._transaction(run)
 
-    def compute_daily_rollups(self, since_day: Optional[str] = None) -> int:
-        """Recompute daily rollups (UTC dates 'YYYY-MM-DD') from raw samples."""
+    def compute_daily_rollups(
+        self,
+        since_day: Optional[str] = None,
+        until_day: Optional[str] = None,
+    ) -> int:
+        """Recompute daily rollups (UTC dates 'YYYY-MM-DD') from raw samples.
+        `until_day` is exclusive (if set, only samples strictly before `until_day` 00:00 UTC are scanned).
+        """
         start = 0.0
         if since_day:
             start = datetime.strptime(since_day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+        end: Optional[float] = None
+        if until_day:
+            end = datetime.strptime(until_day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
         def run() -> int:
             groups: Dict[Tuple[str, str, str], List[Tuple[Any, ...]]] = {}
-            for r in self._conn.execute(
+            if end is not None:
+                cur = self._conn.execute(
                     "SELECT ts, probe_type, target, ok, latency_ms, loss_pct, jitter_ms "
-                    "FROM probe_samples WHERE ts >= ?", (start,)):
+                    "FROM probe_samples WHERE ts >= ? AND ts < ?",
+                    (start, end),
+                )
+            else:
+                cur = self._conn.execute(
+                    "SELECT ts, probe_type, target, ok, latency_ms, loss_pct, jitter_ms "
+                    "FROM probe_samples WHERE ts >= ?",
+                    (start,),
+                )
+            for r in cur:
                 day = datetime.fromtimestamp(r[0], tz=timezone.utc).strftime("%Y-%m-%d")
                 groups.setdefault((day, r[1], r[2]), []).append(tuple(r[3:]))
             for key, rows in groups.items():
@@ -430,29 +484,67 @@ class SqliteStore:
             return len(groups)
         return self._transaction(run)
 
-    def purge_old_samples(self, retention_days: int, now_ts: Optional[float] = None,
-                          vacuum: bool = True) -> int:
-        """Roll up, then delete raw samples older than retention_days. Returns deleted rows."""
+    def purge_old_samples(
+        self,
+        retention_days: int,
+        now_ts: Optional[float] = None,
+        vacuum: bool = True,
+        *,
+        events_retention_days: int = 180,
+        hourly_rollup_retention_days: int = 365,
+    ) -> int:
+        """Roll up boundary buckets, then delete expired raw samples (and long-expired events/rollups)."""
         import time
         now = time.time() if now_ts is None else now_ts
         cutoff = now - retention_days * 86400
         self._write()
         with self._lock:
             old = self._conn.execute("SELECT MIN(ts) FROM probe_samples").fetchone()[0]
-            if old is None or old >= cutoff:
-                return 0
-            # preserve aggregates of data about to disappear
-            self.compute_hourly_rollups(old)
-            self.compute_daily_rollups(
-                datetime.fromtimestamp(old, tz=timezone.utc).strftime("%Y-%m-%d"))
-            n = self._transaction(lambda: self._conn.execute(
-                "DELETE FROM probe_samples WHERE ts < ?", (cutoff,)).rowcount)
-            if vacuum and n:
+            deleted_samples = 0
+            if old is not None and old < cutoff:
+                # これから削除される [old, cutoff) が属する時間バケット・日付のみを退避集計する（30日全走査を回避）
+                hourly_until = float((int(cutoff // 3600) + 1) * 3600)
+                cutoff_day = datetime.fromtimestamp(cutoff, tz=timezone.utc).date()
+                daily_until = (cutoff_day + timedelta(days=1)).strftime("%Y-%m-%d")
+                self.compute_hourly_rollups(old, until_ts=hourly_until)
+                self.compute_daily_rollups(
+                    datetime.fromtimestamp(old, tz=timezone.utc).strftime("%Y-%m-%d"),
+                    until_day=daily_until,
+                )
+                deleted_samples = int(
+                    self._transaction(
+                        lambda: self._conn.execute(
+                            "DELETE FROM probe_samples WHERE ts < ?", (cutoff,)
+                        ).rowcount
+                    )
+                )
+
+            deleted_aux = 0
+            if events_retention_days > 0:
+                ev_cutoff = now - events_retention_days * 86400
+                deleted_aux += int(
+                    self._transaction(
+                        lambda: self._conn.execute(
+                            "DELETE FROM events WHERE ts < ?", (ev_cutoff,)
+                        ).rowcount
+                    )
+                )
+            if hourly_rollup_retention_days > 0:
+                hr_cutoff = int(now - hourly_rollup_retention_days * 86400)
+                deleted_aux += int(
+                    self._transaction(
+                        lambda: self._conn.execute(
+                            "DELETE FROM hourly_rollups WHERE bucket_ts < ?", (hr_cutoff,)
+                        ).rowcount
+                    )
+                )
+
+            if vacuum and (deleted_samples or deleted_aux):
                 try:
                     self._conn.execute("VACUUM")
-                except sqlite3.Error:
-                    pass
-            return int(n)
+                except sqlite3.Error as exc:
+                    _log.debug("sqlite VACUUM skipped/failed: %s", exc)
+            return deleted_samples
 
     # ---- queries ----
     def get_latest_samples(self) -> List[Dict[str, Any]]:
@@ -483,6 +575,8 @@ class SqliteStore:
         slot_seconds: int = 1800,
     ) -> Dict[Tuple[str, int], Dict[str, Any]]:
         """Aggregate 24h status bar slots in SQL using the (ts) index."""
+        if slot_seconds <= 0:
+            raise ValueError("slot_seconds must be positive")
         out: Dict[Tuple[str, int], Dict[str, Any]] = {}
         with self._lock:
             cur = self._conn.execute(
@@ -513,6 +607,8 @@ class SqliteStore:
         max_points: int = 300,
     ) -> List[Dict[str, Any]]:
         """Return raw or SQL-bucketed timeseries points using the (probe_type, ts) index."""
+        if max_points <= 0:
+            raise ValueError("max_points must be positive")
         with self._lock:
             r_min = self._conn.execute(
                 "SELECT ts FROM probe_samples WHERE probe_type=? AND ts>=? AND ts<=? "
@@ -582,6 +678,65 @@ class SqliteStore:
         return self._query(
             "SELECT * FROM probe_samples WHERE probe_type=? AND ts>=? AND ts<=? ORDER BY ts, id",
             (probe_type, since_ts, until))
+
+    def query_hourly_rollups_aggregated(
+        self,
+        probe_type: str,
+        since_ts: float,
+        until_ts: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """複数ターゲットの hourly_rollups を bucket_ts ごとに加重平均集約して返す。"""
+        until = float("inf") if until_ts is None else float(until_ts)
+        return self._query(
+            "SELECT bucket_ts, "
+            "SUM(samples) AS samples, "
+            "SUM(ok_count) AS ok_count, "
+            "CASE WHEN SUM(CASE WHEN avg_latency_ms IS NOT NULL THEN ok_count ELSE 0 END) > 0 "
+            "THEN SUM(CASE WHEN avg_latency_ms IS NOT NULL THEN avg_latency_ms * ok_count ELSE 0 END) "
+            "/ SUM(CASE WHEN avg_latency_ms IS NOT NULL THEN ok_count ELSE 0 END) ELSE NULL END AS avg_latency_ms, "
+            "CASE WHEN SUM(CASE WHEN avg_loss_pct IS NOT NULL THEN samples ELSE 0 END) > 0 "
+            "THEN SUM(CASE WHEN avg_loss_pct IS NOT NULL THEN avg_loss_pct * samples ELSE 0 END) "
+            "/ SUM(CASE WHEN avg_loss_pct IS NOT NULL THEN samples ELSE 0 END) ELSE NULL END AS avg_loss_pct, "
+            "CASE WHEN SUM(CASE WHEN avg_jitter_ms IS NOT NULL THEN samples ELSE 0 END) > 0 "
+            "THEN SUM(CASE WHEN avg_jitter_ms IS NOT NULL THEN avg_jitter_ms * samples ELSE 0 END) "
+            "/ SUM(CASE WHEN avg_jitter_ms IS NOT NULL THEN samples ELSE 0 END) ELSE NULL END AS avg_jitter_ms "
+            "FROM hourly_rollups "
+            "WHERE probe_type=? AND bucket_ts>=? AND bucket_ts<=? "
+            "GROUP BY bucket_ts ORDER BY bucket_ts",
+            (probe_type, since_ts, until),
+        )
+
+    def query_daily_rollups_aggregated(
+        self,
+        probe_type: str,
+        since_day: str,
+    ) -> List[Dict[str, Any]]:
+        """複数ターゲットの daily_rollups を day ごとに加重平均集約して返す。"""
+        return self._query(
+            "SELECT day, "
+            "SUM(samples) AS samples, "
+            "SUM(ok_count) AS ok_count, "
+            "CASE WHEN SUM(CASE WHEN avg_latency_ms IS NOT NULL THEN ok_count ELSE 0 END) > 0 "
+            "THEN SUM(CASE WHEN avg_latency_ms IS NOT NULL THEN avg_latency_ms * ok_count ELSE 0 END) "
+            "/ SUM(CASE WHEN avg_latency_ms IS NOT NULL THEN ok_count ELSE 0 END) ELSE NULL END AS avg_latency_ms, "
+            "CASE WHEN SUM(CASE WHEN avg_loss_pct IS NOT NULL THEN samples ELSE 0 END) > 0 "
+            "THEN SUM(CASE WHEN avg_loss_pct IS NOT NULL THEN avg_loss_pct * samples ELSE 0 END) "
+            "/ SUM(CASE WHEN avg_loss_pct IS NOT NULL THEN samples ELSE 0 END) ELSE NULL END AS avg_loss_pct, "
+            "CASE WHEN SUM(CASE WHEN avg_jitter_ms IS NOT NULL THEN samples ELSE 0 END) > 0 "
+            "THEN SUM(CASE WHEN avg_jitter_ms IS NOT NULL THEN avg_jitter_ms * samples ELSE 0 END) "
+            "/ SUM(CASE WHEN avg_jitter_ms IS NOT NULL THEN samples ELSE 0 END) ELSE NULL END AS avg_jitter_ms "
+            "FROM daily_rollups "
+            "WHERE probe_type=? AND day>=? "
+            "GROUP BY day ORDER BY day",
+            (probe_type, since_day),
+        )
+
+    def query_reboots_range(self, since_ts: float, until_ts: float) -> List[Dict[str, Any]]:
+        """指定期間の再起動履歴を昇順で返す。"""
+        return self._query(
+            "SELECT ts, ts_iso, reason FROM reboots WHERE ts >= ? AND ts <= ? ORDER BY ts",
+            (since_ts, until_ts),
+        )
 
     def get_reboots(self, limit: int = 200) -> List[Dict[str, Any]]:
         return self._query("SELECT * FROM reboots ORDER BY ts DESC, id DESC LIMIT ?", (limit,))

@@ -53,12 +53,12 @@ def _num(v: Any) -> Optional[float]:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
-def _ping_samples(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _ping_samples(rec: Dict[str, Any], *, router_target: str = "router") -> List[Dict[str, Any]]:
     ts = rec["_ts"]
     iso = rec.get("timestamp") if isinstance(rec.get("timestamp"), str) else None
     out = []
     for key, okkey, ptype, target in (
-            ("router_ping_ms", "router_ok", "icmp_router", "router"),
+            ("router_ping_ms", "router_ok", "icmp_router", router_target),
             ("external_ping_ms", "external_ok", "icmp_v4", rec.get("external_host") or "external")):
         if okkey not in rec:
             continue
@@ -69,19 +69,27 @@ def _ping_samples(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
-def migrate_jsonl_to_sqlite(events_path: Optional[Union[str, Path]],
-                            reboots_path: Optional[Union[str, Path]],
-                            db_path: Union[str, Path]) -> Dict[str, int]:
+def migrate_jsonl_to_sqlite(
+    events_path: Optional[Union[str, Path]],
+    reboots_path: Optional[Union[str, Path]],
+    db_path: Union[str, Path],
+    *,
+    router_target: str = "router",
+) -> Dict[str, int]:
     stats = {"samples": 0, "events": 0, "reboots": 0, "skipped_corrupt": 0, "skipped_duplicate": 0}
     ev_p = Path(events_path) if events_path else None
     rb_p = Path(reboots_path) if reboots_path else None
     with SqliteStore(db_path) as store:
-        conn = store.connection
-        # existing keys for idempotency
-        seen_samples = {(r[0], r[1]) for r in conn.execute(
-            "SELECT ts, probe_type || '|' || target FROM probe_samples")}
-        seen_events = {(r[0], r[1]) for r in conn.execute("SELECT ts, event FROM events")}
-        seen_reboots = {r[0] for r in conn.execute("SELECT ts FROM reboots")}
+        # existing keys for idempotency (tuple key avoids delimiter collision on '|')
+        seen_samples = {
+            (r["ts"], r["probe_type"], r["target"])
+            for r in store._query("SELECT ts, probe_type, target FROM probe_samples")
+        }
+        seen_events = {
+            (r["ts"], r["event"])
+            for r in store._query("SELECT ts, event FROM events")
+        }
+        seen_reboots = {r["ts"] for r in store._query("SELECT ts FROM reboots")}
 
         samples: List[Dict[str, Any]] = []
         events: List[Dict[str, Any]] = []
@@ -100,8 +108,8 @@ def migrate_jsonl_to_sqlite(events_path: Optional[Union[str, Path]],
                 stats["skipped_corrupt"] += 1
                 continue
             if name == "ping_cycle":
-                for s in _ping_samples(rec):
-                    key = (s["ts"], f"{s['probe_type']}|{s['target']}")
+                for s in _ping_samples(rec, router_target=router_target):
+                    key = (s["ts"], s["probe_type"], s["target"])
                     if key in seen_samples:
                         stats["skipped_duplicate"] += 1
                         continue

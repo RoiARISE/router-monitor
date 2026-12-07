@@ -671,7 +671,8 @@ class DashboardService:
         }
         payload_bytes = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
         etag = compute_etag(payload_bytes)
-        self.cache.set(cache_key, (data, payload_bytes, etag))
+        if not (db_p is not None and db_p.exists() and not available):
+            self.cache.set(cache_key, (data, payload_bytes, etag))
         return ServiceResponse(data=data, payload_bytes=payload_bytes, etag=etag)
 
     def get_quality_timeseries(
@@ -703,41 +704,76 @@ class DashboardService:
         reboots: List[Dict[str, Any]] = []
 
         store = self._open_ro_store(db_p)
+        store_opened = store is not None
         if store is not None:
             try:
                 if range_str == "30d":
                     since_day = datetime.fromtimestamp(since_ts, tz=timezone.utc).strftime("%Y-%m-%d")
-                    daily_rows = store.connection.execute(
-                        "SELECT day, samples, ok_count, avg_latency_ms, avg_loss_pct, avg_jitter_ms "
-                        "FROM daily_rollups WHERE probe_type=? AND day>=? ORDER BY day",
-                        (probe, since_day),
-                    ).fetchall()
+                    daily_rows = store.query_daily_rollups_aggregated(probe, since_day)
                     for r in daily_rows:
                         day_ts = datetime.strptime(r["day"], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
                         points.append(
                             {
                                 "ts": day_ts,
                                 "ts_iso": iso_from_ts(day_ts),
-                                "latency_ms": r["avg_latency_ms"],
-                                "loss_pct": r["avg_loss_pct"],
-                                "jitter_ms": r["avg_jitter_ms"],
+                                "latency_ms": round(float(r["avg_latency_ms"]), 3) if r["avg_latency_ms"] is not None else None,
+                                "loss_pct": round(float(r["avg_loss_pct"]), 2) if r["avg_loss_pct"] is not None else None,
+                                "jitter_ms": round(float(r["avg_jitter_ms"]), 3) if r["avg_jitter_ms"] is not None else None,
                                 "ok": bool(r["ok_count"] > 0),
                             }
                         )
+                    # ロールアップでカバーされていない先頭・末尾区間を raw samples で補完
+                    if points:
+                        merged: List[Dict[str, Any]] = []
+                        first_ts = float(points[0]["ts"])
+                        last_ts = float(points[-1]["ts"])
+                        if first_ts - since_ts > 86400.0:
+                            merged.extend(
+                                store.query_probe_samples_bucketed(
+                                    probe, since_ts, first_ts - 1.0, max_points=MAX_TIMESERIES_POINTS
+                                )
+                            )
+                        merged.extend(points)
+                        if now_ts - (last_ts + 86400.0) > 3600.0:
+                            merged.extend(
+                                store.query_probe_samples_bucketed(
+                                    probe, last_ts + 86400.0, now_ts, max_points=MAX_TIMESERIES_POINTS
+                                )
+                            )
+                        points = merged
                 if range_str in ("7d", "30d") and not points:
-                    rollup_rows = store.get_timeseries(probe, since_ts, until_ts=now_ts, use_rollups=True)
+                    rollup_rows = store.query_hourly_rollups_aggregated(probe, since_ts, now_ts)
                     for r in rollup_rows:
                         bts = float(r["bucket_ts"])
                         points.append(
                             {
                                 "ts": bts,
                                 "ts_iso": iso_from_ts(bts),
-                                "latency_ms": r["avg_latency_ms"],
-                                "loss_pct": r["avg_loss_pct"],
-                                "jitter_ms": r["avg_jitter_ms"],
+                                "latency_ms": round(float(r["avg_latency_ms"]), 3) if r["avg_latency_ms"] is not None else None,
+                                "loss_pct": round(float(r["avg_loss_pct"]), 2) if r["avg_loss_pct"] is not None else None,
+                                "jitter_ms": round(float(r["avg_jitter_ms"]), 3) if r["avg_jitter_ms"] is not None else None,
                                 "ok": bool(r["ok_count"] > 0),
                             }
                         )
+                    # 一部のみロールアップ済み（初回起動・移行直後等）のとき未カバー区間を raw samples で補完
+                    if points:
+                        merged_h: List[Dict[str, Any]] = []
+                        first_ts = float(points[0]["ts"])
+                        last_ts = float(points[-1]["ts"])
+                        if first_ts - since_ts > 7200.0:
+                            merged_h.extend(
+                                store.query_probe_samples_bucketed(
+                                    probe, since_ts, first_ts - 1.0, max_points=MAX_TIMESERIES_POINTS
+                                )
+                            )
+                        merged_h.extend(points)
+                        if now_ts - (last_ts + 3600.0) > 3600.0:
+                            merged_h.extend(
+                                store.query_probe_samples_bucketed(
+                                    probe, last_ts + 3600.0, now_ts, max_points=MAX_TIMESERIES_POINTS
+                                )
+                            )
+                        points = merged_h
                 if not points:
                     points = store.query_probe_samples_bucketed(
                         probe, since_ts, now_ts, max_points=MAX_TIMESERIES_POINTS
@@ -745,10 +781,7 @@ class DashboardService:
                 else:
                     points = self._downsample_points(points, MAX_TIMESERIES_POINTS)
 
-                rb_rows = store.connection.execute(
-                    "SELECT ts, ts_iso, reason FROM reboots WHERE ts >= ? AND ts <= ? ORDER BY ts",
-                    (since_ts, now_ts),
-                ).fetchall()
+                rb_rows = store.query_reboots_range(since_ts, now_ts)
                 reboots = [
                     {"ts": r["ts"], "ts_iso": r["ts_iso"], "reason": r["reason"]}
                     for r in rb_rows
@@ -759,7 +792,8 @@ class DashboardService:
         data = {"probe": probe, "range": range_str, "points": points, "reboots": reboots}
         payload_bytes = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
         etag = compute_etag(payload_bytes)
-        self.cache.set(cache_key, (data, payload_bytes, etag))
+        if not (db_p is not None and db_p.exists() and not store_opened):
+            self.cache.set(cache_key, (data, payload_bytes, etag))
         return ServiceResponse(data=data, payload_bytes=payload_bytes, etag=etag)
 
     def get_incidents(
@@ -778,6 +812,7 @@ class DashboardService:
 
         incidents: List[Dict[str, Any]] = []
         store = self._open_ro_store(db_p)
+        store_opened = store is not None
         if store is not None:
             try:
                 incidents = store.get_incidents(limit=limit)
@@ -786,7 +821,8 @@ class DashboardService:
 
         payload_bytes = json.dumps(incidents, ensure_ascii=False, default=str).encode("utf-8")
         etag = compute_etag(payload_bytes)
-        self.cache.set(cache_key, (incidents, payload_bytes, etag))
+        if not (db_p is not None and db_p.exists() and not store_opened):
+            self.cache.set(cache_key, (incidents, payload_bytes, etag))
         return ServiceResponse(data=incidents, payload_bytes=payload_bytes, etag=etag)
 
     def get_wan_ip(
@@ -806,6 +842,7 @@ class DashboardService:
         latest: Dict[str, Optional[Dict[str, Any]]] = {"v4": None, "v6": None}
         history: List[Dict[str, Any]] = []
         store = self._open_ro_store(db_p)
+        store_opened = store is not None
         if store is not None:
             try:
                 wips = store.get_latest_wan_ips()
@@ -817,5 +854,6 @@ class DashboardService:
         data = {"latest": latest, "history": history}
         payload_bytes = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
         etag = compute_etag(payload_bytes)
-        self.cache.set(cache_key, (data, payload_bytes, etag))
+        if not (db_p is not None and db_p.exists() and not store_opened):
+            self.cache.set(cache_key, (data, payload_bytes, etag))
         return ServiceResponse(data=data, payload_bytes=payload_bytes, etag=etag)

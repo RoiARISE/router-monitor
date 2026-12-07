@@ -298,6 +298,27 @@ def collect_forbidden_values(config: Config) -> List[str]:
     _add(config.notify.misskey_api_token)
     _add(config.notify.misskey_instance_url)
 
+    # 監視先の独自ホスト名・URL 等も禁止値として収集し、将来の項目追加時にも漏洩を防ぐ
+    for ext_host in config.ping_targets.external:
+        _add(ext_host)
+    qm = getattr(config, "quality_monitor", None)
+    if qm is not None:
+        dns_cfg = getattr(qm, "dns", None)
+        if dns_cfg is not None:
+            _add(getattr(dns_cfg, "query_domain", None))
+            for srv in getattr(dns_cfg, "external_servers", ()):
+                _add(srv)
+        http_cfg = getattr(qm, "http", None)
+        if http_cfg is not None:
+            for tgt in getattr(http_cfg, "targets", ()):
+                url_val = getattr(tgt, "url", None)
+                _add(url_val)
+                if isinstance(url_val, str) and url_val:
+                    try:
+                        _add(urlparse(url_val).hostname)
+                    except ValueError:
+                        pass
+
     st = config.storage
     if st.enabled and st.sqlite_path:
         db_file = Path(st.sqlite_path)

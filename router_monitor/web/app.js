@@ -458,6 +458,15 @@
   }
 
   // ── サマリーカード ────────────────────────────────────────
+  let lastSummaryData = null;
+
+  function computeEffectiveAgeSeconds(monitor) {
+    if (!monitor || !monitor.last_ping_at) return monitor ? monitor.age_seconds : null;
+    const parsed = Date.parse(monitor.last_ping_at);
+    if (!Number.isFinite(parsed)) return monitor.age_seconds;
+    return Math.max(0, (Date.now() - parsed) / 1000);
+  }
+
   async function loadSummary() {
     const url = selectedDate
       ? `/api/summary?date=${encodeURIComponent(selectedDate)}`
@@ -472,14 +481,19 @@
       return null;
     }
 
+    let r;
     if (result.notModified) {
-      return { notModified: true };
-    }
-
-    const r = result.data;
-    if (!r || typeof r !== 'object') {
-      setEndpointError('summary', 'サマリー応答形式が不正です');
-      return null;
+      if (!lastSummaryData) {
+        return { notModified: true };
+      }
+      r = lastSummaryData;
+    } else {
+      r = result.data;
+      if (!r || typeof r !== 'object') {
+        setEndpointError('summary', 'サマリー応答形式が不正です');
+        return null;
+      }
+      lastSummaryData = r;
     }
 
     const lastUpdEl = document.getElementById('last-updated');
@@ -492,8 +506,18 @@
 
     const reboot = r.reboot || { total: 0, month: 0, today: 0 };
     const ping = r.ping || r.ping_today || { total_cycles: 0, router_false: 0, external_false: 0 };
-    const monitor = r.monitor || { alive: false, last_ping_at: null };
+    const rawMonitor = r.monitor || { alive: false, last_ping_at: null };
     const intervalSec = r.interval_seconds || 30;
+    const effectiveAge = result.notModified
+      ? computeEffectiveAgeSeconds(rawMonitor)
+      : rawMonitor.age_seconds;
+    const monitor = {
+      ...rawMonitor,
+      age_seconds: effectiveAge,
+      alive: rawMonitor.last_ping_at && effectiveAge !== null && effectiveAge !== undefined
+        ? effectiveAge <= Math.max(intervalSec * 3, 60)
+        : Boolean(rawMonitor.alive),
+    };
     const totalCycles = ping.total_cycles || 0;
     const isToday = !selectedDate || selectedDate === localTodayIso();
     const dayLabel = isToday ? '今日' : r.date || selectedDate;

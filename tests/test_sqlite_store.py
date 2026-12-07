@@ -318,3 +318,64 @@ def test_sqlite_store_resolve_stale_open_incidents(tmp_path):
         assert store.get_open_incidents() == []
 
 
+
+
+def test_transaction_rolls_back_on_commit_failure_without_deadlock(tmp_path):
+    """COMMIT 失敗時に ROLLBACK が発行され、次のトランザクションがデッドロックしないこと。"""
+    import sqlite3
+
+    store = SqliteStore(tmp_path / "commit_fail.db")
+    try:
+        orig_conn = store._conn
+
+        class _CommitFailConn:
+            def __init__(self, inner):
+                self._inner = inner
+                self.failed_once = False
+
+            def execute(self, sql, *args, **kwargs):
+                if sql == "COMMIT" and not self.failed_once:
+                    self.failed_once = True
+                    raise sqlite3.OperationalError("simulated disk full on COMMIT")
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def executemany(self, sql, *args, **kwargs):
+                return self._inner.executemany(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        store._conn = _CommitFailConn(orig_conn)  # type: ignore[assignment]
+        with pytest.raises(sqlite3.OperationalError, match="simulated disk full"):
+            store.insert_probe_samples([{"ts": 1000.0, "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": True}])
+        # ロールバック済みのため、以降の書き込みが正常に成功すること
+        store._conn = orig_conn
+        assert store.insert_probe_samples([{"ts": 1001.0, "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": True}]) == 1
+    finally:
+        store.close()
+
+
+def test_purge_old_samples_bounds_rollup_window_and_validates_args(tmp_path):
+    """purge_old_samples が削除境界より新しい日次バケットまで再集計しないこと、および不正引数を拒否すること。"""
+    store = SqliteStore(tmp_path / "bounded.db")
+    try:
+        now_ts = 1_750_000_000.0
+        old_ts = now_ts - 35 * 86400
+        recent_ts = now_ts - 3600
+        store.insert_probe_samples([
+            {"ts": old_ts, "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": True, "latency_ms": 10.0, "loss_pct": 0.0},
+            {"ts": recent_ts, "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": True, "latency_ms": 20.0, "loss_pct": 0.0},
+        ])
+        deleted = store.purge_old_samples(retention_days=30, now_ts=now_ts, vacuum=False)
+        assert deleted == 1
+        # 直近サンプル（削除対象外）の時刻は purge の境界集計に含まれない
+        recent_bucket = int(recent_ts // 3600) * 3600
+        rows = store.get_timeseries("icmp_v4", recent_bucket, recent_bucket, use_rollups=True)
+        assert rows == []
+
+        with pytest.raises(ValueError, match="slot_seconds"):
+            store.query_status_bar_slots(0.0, 100.0, slot_seconds=0)
+        with pytest.raises(ValueError, match="max_points"):
+            store.query_probe_samples_bucketed("icmp_v4", 0.0, 100.0, max_points=0)
+    finally:
+        store.close()
