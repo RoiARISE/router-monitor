@@ -1277,6 +1277,16 @@ def test_export_and_restore_persisted_state_round_trip():
     # セッション開始は 320 秒前として復元されている
     assert sm2._session_start_time == -310.0
 
+    # FAILED でも active なカウンタ/フラグが無い場合はスキップ理由をログに記録すること
+    logged_events = []
+    sm3 = RouterStateMachine(
+        clock=FakeClock(start=10.0),
+        logger=lambda ev, **kw: logged_events.append((ev, kw)),
+    )
+    assert sm3.restore_persisted_state({"state": RouterState.FAILED.value, "retry_count": 0}) is True
+    assert sm3.state == RouterState.NORMAL
+    assert any(ev == "persisted_failed_state_skipped" for ev, _ in logged_events)
+
 
 def test_restore_persisted_state_guards_future_ntp_timestamps_and_corrupt_values():
     """H-4: NTP 逆行による未来時刻・破損値・期限切れセッションでも安全に無視・クランプすること。"""

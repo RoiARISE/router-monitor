@@ -334,13 +334,17 @@ class RouterStateMachine:
 
         # 5. 非過渡状態 (FAILED) のみ安全に復元
         raw_state = data.get("state")
-        if (
-            raw_state == RouterState.FAILED.value
-            and (self.relay_stuck_off or self.retry_count > 0 or self.relay_fail_count > 0)
-        ):
-            self.state = RouterState.FAILED
-            self._failed_since = self.clock()
-            restored = True
+        if raw_state == RouterState.FAILED.value:
+            if self.relay_stuck_off or self.retry_count > 0 or self.relay_fail_count > 0:
+                self.state = RouterState.FAILED
+                self._failed_since = self.clock()
+                restored = True
+            else:
+                self.log(
+                    "persisted_failed_state_skipped",
+                    reason="no_active_failure_counters",
+                    session_expired=session_expired,
+                )
 
         return restored
 

@@ -335,6 +335,7 @@ class QualityEvaluator:
         results: Sequence[ProbeResult],
         *,
         suppress: bool = False,
+        deferred_notifications: Optional[List[str]] = None,
     ) -> QualitySignals:
         now = self._clock()
         if suppress:
@@ -344,6 +345,12 @@ class QualityEvaluator:
                     st.consecutive_good = 0
                     st.peak_value = None
             return self._snapshot(now, suppressed=True)
+
+        def _emit_or_defer(msg: str) -> None:
+            if deferred_notifications is not None:
+                deferred_notifications.append(msg)
+            else:
+                self._safe_notify(msg)
 
         for ev in self._eval_rules(results):
             st = self._states[ev.kind]
@@ -370,7 +377,7 @@ class QualityEvaluator:
                             summary=ev.summary,
                         )
                         label = _RULE_LABELS.get(ev.kind, ev.kind)
-                        self._safe_notify(f"⚠️ 回線品質悪化 ({label}): {ev.summary}")
+                        _emit_or_defer(f"⚠️ 回線品質悪化 ({label}): {ev.summary}")
                 elif (
                     ev.metric is not None
                     and st.peak_value is not None
@@ -394,7 +401,7 @@ class QualityEvaluator:
                             summary=rec_summary,
                         )
                         label = _RULE_LABELS.get(ev.kind, ev.kind)
-                        self._safe_notify(f"✅ 回線品質復旧 ({label}): 継続 {duration:.0f}秒")
+                        _emit_or_defer(f"✅ 回線品質復旧 ({label}): 継続 {duration:.0f}秒")
                         st.active = False
                         st.degraded_since = None
                         st.consecutive_good = 0

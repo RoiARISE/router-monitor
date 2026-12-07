@@ -15,6 +15,7 @@
 import logging
 import math
 import re
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -104,6 +105,7 @@ class Notifier:
         self.sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
         self._pending: List[_PendingItem] = []
         self._blocked_until: Dict[int, float] = {}
+        self._lock = threading.RLock()
 
     def _is_channel_blocked(self, channel: Any, now: float) -> bool:
         """429 Retry-After によるバックオフ期間内なら True を返す。"""
@@ -184,30 +186,31 @@ class Notifier:
         quiet_deferred: bool = False,
         occurred_time: Optional[dtime] = None,
     ) -> None:
-        if self.max_pending <= 0:
-            return
-        now_mono = self.clock()
-        wall_time = occurred_time if occurred_time is not None else self.now_fn()
-        self._pending.append(
-            _PendingItem(
-                channel=channel,
-                message=message,
-                force=force,
-                created_at=now_mono,
-                created_wall_time=wall_time,
-                attempts=0,
-                quiet_deferred=quiet_deferred,
-                ttl_anchor=None if quiet_deferred else now_mono,
+        with self._lock:
+            if self.max_pending <= 0:
+                return
+            now_mono = self.clock()
+            wall_time = occurred_time if occurred_time is not None else self.now_fn()
+            self._pending.append(
+                _PendingItem(
+                    channel=channel,
+                    message=message,
+                    force=force,
+                    created_at=now_mono,
+                    created_wall_time=wall_time,
+                    attempts=0,
+                    quiet_deferred=quiet_deferred,
+                    ttl_anchor=None if quiet_deferred else now_mono,
+                )
             )
-        )
-        if len(self._pending) > self.max_pending:
-            dropped_count = len(self._pending) - self.max_pending
-            self._pending = self._pending[-self.max_pending:]
-            self.logger(
-                "notify_pending_dropped",
-                dropped=dropped_count,
-                max_pending=self.max_pending,
-            )
+            if len(self._pending) > self.max_pending:
+                dropped_count = len(self._pending) - self.max_pending
+                self._pending = self._pending[-self.max_pending:]
+                self.logger(
+                    "notify_pending_dropped",
+                    dropped=dropped_count,
+                    max_pending=self.max_pending,
+                )
 
     def send(
         self,
@@ -228,162 +231,165 @@ class Notifier:
             True  : 有効チャンネルが 0 件、または少なくとも 1 チャンネルへの即時送信に成功
             False : 夜間保留・オフライン保留で送信見送り、または全チャンネルで送信失敗
         """
-        bypass_quiet = force or urgent
-        if self.quiet_hours_enabled and not bypass_quiet:
-            now_time = self.now_fn()
-            if is_in_quiet_hours(now_time, self.quiet_hours_start, self.quiet_hours_end):
-                self.logger(
-                    "notification_suppressed_quiet_hours",
-                    time=now_time.strftime("%H:%M"),
-                    quiet_range=f"{self.quiet_hours_start}-{self.quiet_hours_end}",
-                    message_preview=message[:50],
-                    queued=len(self._channels),
-                )
-                _log.info("夜間通知抑制時間帯のため通知を保留キューへ積みました: %s", message[:50])
+        with self._lock:
+            bypass_quiet = force or urgent
+            if self.quiet_hours_enabled and not bypass_quiet:
+                now_time = self.now_fn()
+                if is_in_quiet_hours(now_time, self.quiet_hours_start, self.quiet_hours_end):
+                    self.logger(
+                        "notification_suppressed_quiet_hours",
+                        time=now_time.strftime("%H:%M"),
+                        quiet_range=f"{self.quiet_hours_start}-{self.quiet_hours_end}",
+                        message_preview=message[:50],
+                        queued=len(self._channels),
+                    )
+                    _log.info("夜間通知抑制時間帯のため通知を保留キューへ積みました: %s", message[:50])
+                    for channel in self._channels:
+                        self._enqueue_pending(
+                            channel,
+                            message,
+                            force=False,
+                            quiet_deferred=True,
+                            occurred_time=now_time,
+                        )
+                    return False
+
+            if not self._channels:
+                return True
+
+            if defer_if_offline and not online and not force:
+                now_time = self.now_fn()
                 for channel in self._channels:
                     self._enqueue_pending(
                         channel,
                         message,
-                        force=False,
-                        quiet_deferred=True,
+                        force=bypass_quiet,
+                        quiet_deferred=False,
                         occurred_time=now_time,
                     )
                 return False
 
-        if not self._channels:
-            return True
-
-        if defer_if_offline and not online and not force:
-            now_time = self.now_fn()
+            any_succeeded = False
             for channel in self._channels:
-                self._enqueue_pending(
-                    channel,
-                    message,
-                    force=bypass_quiet,
-                    quiet_deferred=False,
-                    occurred_time=now_time,
-                )
-            return False
-
-        any_succeeded = False
-        for channel in self._channels:
-            now_mono = self.clock()
-            if self._is_channel_blocked(channel, now_mono):
-                self._enqueue_pending(channel, message, force=bypass_quiet)
-                continue
-            try:
-                result = channel.send(message)
-                if result is False:
-                    if bool(getattr(channel, "last_permanent_error", False)):
-                        self.logger(
-                            "notify_permanent_error_dropped",
-                            channel=repr(channel),
-                            message_preview=message[:50],
-                        )
+                now_mono = self.clock()
+                if self._is_channel_blocked(channel, now_mono):
+                    self._enqueue_pending(channel, message, force=bypass_quiet)
+                    continue
+                try:
+                    result = channel.send(message)
+                    if result is False:
+                        if bool(getattr(channel, "last_permanent_error", False)):
+                            self.logger(
+                                "notify_permanent_error_dropped",
+                                channel=repr(channel),
+                                message_preview=message[:50],
+                            )
+                        else:
+                            self._record_channel_backoff(channel, self.clock())
+                            self._enqueue_pending(channel, message, force=bypass_quiet)
                     else:
-                        self._record_channel_backoff(channel, self.clock())
-                        self._enqueue_pending(channel, message, force=bypass_quiet)
-                else:
-                    any_succeeded = True
-            except Exception as exc:
-                _log.exception("通知チャンネル %s で予期せぬエラーが発生しました: %s", channel, exc)
-                self._enqueue_pending(channel, message, force=bypass_quiet)
-        return any_succeeded
+                        any_succeeded = True
+                except Exception as exc:
+                    _log.exception("通知チャンネル %s で予期せぬエラーが発生しました: %s", channel, exc)
+                    self._enqueue_pending(channel, message, force=bypass_quiet)
+            return any_succeeded
 
     def flush_pending(self) -> int:
         """送信失敗・夜間保留中の通知を再送する。成功した件数を返す。"""
-        if not self._pending:
-            return 0
-        now = self.clock()
-        in_quiet = self.quiet_hours_enabled and is_in_quiet_hours(
-            self.now_fn(), self.quiet_hours_start, self.quiet_hours_end
-        )
-        still_pending: List[_PendingItem] = []
-        failed_channel_ids: set = set()
-        sent_count_by_channel: Dict[int, int] = {}
-        delivered = 0
-        dropped_expired = 0
-        dropped_max_attempts = 0
-
-        for item in self._pending:
-            if in_quiet and not item.force:
-                # 夜間保留アイテムは quiet_hours 中の待機時間を TTL から除外する
-                if not item.quiet_deferred:
-                    anchor = item.ttl_anchor if item.ttl_anchor is not None else item.created_at
-                    if self.pending_ttl_seconds > 0 and (now - anchor) >= self.pending_ttl_seconds:
-                        dropped_expired += 1
-                        continue
-                still_pending.append(item)
-                continue
-
-            # quiet_hours 明け（または force）で初めて TTL カウントを開始
-            if item.quiet_deferred and item.ttl_anchor is None:
-                item.ttl_anchor = now
-
-            anchor = item.ttl_anchor if item.ttl_anchor is not None else item.created_at
-            if self.pending_ttl_seconds > 0 and (now - anchor) >= self.pending_ttl_seconds:
-                dropped_expired += 1
-                continue
-
-            ch_id = id(item.channel)
-            if ch_id in failed_channel_ids or self._is_channel_blocked(item.channel, self.clock()):
-                still_pending.append(item)
-                continue
-
-            if sent_count_by_channel.get(ch_id, 0) >= 1 and self.pacing_seconds > 0:
-                self.sleep_fn(self.pacing_seconds)
-
-            payload = _format_pending_message(item.message, item.created_wall_time)
-            try:
-                result = item.channel.send(payload)
-                sent_count_by_channel[ch_id] = sent_count_by_channel.get(ch_id, 0) + 1
-                if result is False:
-                    if bool(getattr(item.channel, "last_permanent_error", False)):
-                        # 恒久 4xx エラー（429 除く）は即破棄し、同一チャンネルの後続アイテムをブロックしない
-                        self.logger(
-                            "notify_permanent_error_dropped",
-                            channel=repr(item.channel),
-                            message_preview=item.message[:50],
-                        )
-                    else:
-                        self._record_channel_backoff(item.channel, self.clock())
-                        item.attempts += 1
-                        failed_channel_ids.add(ch_id)
-                        if item.attempts < self.max_pending_attempts:
-                            still_pending.append(item)
-                        else:
-                            dropped_max_attempts += 1
-                else:
-                    delivered += 1
-            except Exception as exc:
-                _log.debug("保留通知の再送に失敗しました (%s): %s", item.channel, exc)
-                item.attempts += 1
-                failed_channel_ids.add(ch_id)
-                if item.attempts < self.max_pending_attempts:
-                    still_pending.append(item)
-                else:
-                    dropped_max_attempts += 1
-
-        self._pending = still_pending
-        if dropped_expired > 0 or dropped_max_attempts > 0:
-            self.logger(
-                "pending_notifications_dropped",
-                expired=dropped_expired,
-                max_attempts=dropped_max_attempts,
+        with self._lock:
+            if not self._pending:
+                return 0
+            now = self.clock()
+            in_quiet = self.quiet_hours_enabled and is_in_quiet_hours(
+                self.now_fn(), self.quiet_hours_start, self.quiet_hours_end
             )
-        if delivered > 0:
-            self.logger("pending_notifications_flushed", count=delivered)
-        return delivered
+            still_pending: List[_PendingItem] = []
+            failed_channel_ids: set = set()
+            sent_count_by_channel: Dict[int, int] = {}
+            delivered = 0
+            dropped_expired = 0
+            dropped_max_attempts = 0
+
+            for item in self._pending:
+                if in_quiet and not item.force:
+                    # 夜間保留アイテムは quiet_hours 中の待機時間を TTL から除外する
+                    if not item.quiet_deferred:
+                        anchor = item.ttl_anchor if item.ttl_anchor is not None else item.created_at
+                        if self.pending_ttl_seconds > 0 and (now - anchor) >= self.pending_ttl_seconds:
+                            dropped_expired += 1
+                            continue
+                    still_pending.append(item)
+                    continue
+
+                # quiet_hours 明け（または force）で初めて TTL カウントを開始
+                if item.quiet_deferred and item.ttl_anchor is None:
+                    item.ttl_anchor = now
+
+                anchor = item.ttl_anchor if item.ttl_anchor is not None else item.created_at
+                if self.pending_ttl_seconds > 0 and (now - anchor) >= self.pending_ttl_seconds:
+                    dropped_expired += 1
+                    continue
+
+                ch_id = id(item.channel)
+                if ch_id in failed_channel_ids or self._is_channel_blocked(item.channel, self.clock()):
+                    still_pending.append(item)
+                    continue
+
+                if sent_count_by_channel.get(ch_id, 0) >= 1 and self.pacing_seconds > 0:
+                    self.sleep_fn(self.pacing_seconds)
+
+                payload = _format_pending_message(item.message, item.created_wall_time)
+                try:
+                    result = item.channel.send(payload)
+                    sent_count_by_channel[ch_id] = sent_count_by_channel.get(ch_id, 0) + 1
+                    if result is False:
+                        if bool(getattr(item.channel, "last_permanent_error", False)):
+                            # 恒久 4xx エラー（429 除く）は即破棄し、同一チャンネルの後続アイテムをブロックしない
+                            self.logger(
+                                "notify_permanent_error_dropped",
+                                channel=repr(item.channel),
+                                message_preview=item.message[:50],
+                            )
+                        else:
+                            self._record_channel_backoff(item.channel, self.clock())
+                            item.attempts += 1
+                            failed_channel_ids.add(ch_id)
+                            if item.attempts < self.max_pending_attempts:
+                                still_pending.append(item)
+                            else:
+                                dropped_max_attempts += 1
+                    else:
+                        delivered += 1
+                except Exception as exc:
+                    _log.debug("保留通知の再送に失敗しました (%s): %s", item.channel, exc)
+                    item.attempts += 1
+                    failed_channel_ids.add(ch_id)
+                    if item.attempts < self.max_pending_attempts:
+                        still_pending.append(item)
+                    else:
+                        dropped_max_attempts += 1
+
+            self._pending = still_pending
+            if dropped_expired > 0 or dropped_max_attempts > 0:
+                self.logger(
+                    "pending_notifications_dropped",
+                    expired=dropped_expired,
+                    max_attempts=dropped_max_attempts,
+                )
+            if delivered > 0:
+                self.logger("pending_notifications_flushed", count=delivered)
+            return delivered
 
     def close(self) -> None:
         """配下の全通知チャンネルのリソース（HTTP Session 等）をクローズする。"""
-        for channel in self._channels:
-            close_fn = getattr(channel, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception as exc:
-                    _log.debug("通知チャンネル %s のクローズに失敗しました: %s", channel, exc)
+        with self._lock:
+            for channel in self._channels:
+                close_fn = getattr(channel, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception as exc:
+                        _log.debug("通知チャンネル %s のクローズに失敗しました: %s", channel, exc)
 
     def as_notifier_fn(self) -> Callable[..., bool]:
         """ステートマシンが期待する `notifier: Callable` シグネチャ

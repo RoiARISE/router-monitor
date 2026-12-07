@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Optional, cast
 
 from router_monitor.checkers import (
+    PingProbeError,
     arp_check,
     bluetooth_powered,
     host_link_ok,
@@ -278,8 +279,8 @@ def _release_instance_lock(lock_file) -> None:
 
 
 def _parse_iso_datetime(ts: str) -> datetime:
-    """ISO 8601 文字列（末尾 Z 含む）を datetime へパースする。"""
-    normalized = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
+    """ISO 8601 文字列（末尾 Z/z 含む）を datetime へパースする。"""
+    normalized = ts[:-1] + "+00:00" if ts.endswith(("Z", "z")) else ts
     return datetime.fromisoformat(normalized)
 
 
@@ -450,11 +451,27 @@ def _evaluate_quality_safe(
 ) -> None:
     if quality_evaluator is None or not results:
         return
+    deferred_messages: list[str] = []
     try:
         with _QUALITY_EVAL_LOCK:
-            quality_evaluator.evaluate(results, suppress=suppress)
+            eval_params = inspect.signature(quality_evaluator.evaluate).parameters
+            if "deferred_notifications" in eval_params:
+                quality_evaluator.evaluate(
+                    results,
+                    suppress=suppress,
+                    deferred_notifications=deferred_messages,
+                )
+            else:
+                quality_evaluator.evaluate(results, suppress=suppress)
     except Exception as exc:
         syslog.warning("quality_evaluator.evaluate failed for %s: %s", label, exc)
+        return
+
+    for msg in deferred_messages:
+        try:
+            quality_evaluator._safe_notify(msg)
+        except Exception as exc:
+            syslog.warning("quality notification failed for %s: %s", label, exc)
 
 
 def _infer_ipv4_or_none(host: str) -> Optional[int]:
@@ -660,7 +677,23 @@ def run_cycle(
 
     if not use_detailed:
         all_hosts = [config.ping_targets.router_lan_ip, *config.ping_targets.external]
-        ping_results = ping_targets_parallel(all_hosts)
+        try:
+            if "raise_on_probe_error" in inspect.signature(ping_targets_parallel).parameters:
+                ping_results = ping_targets_parallel(all_hosts, raise_on_probe_error=True)
+            else:
+                ping_results = ping_targets_parallel(all_hosts)
+        except PingProbeError as exc:
+            syslog.error(
+                "ICMP probe execution failed (%s); skipping state machine tick to avoid false reboot",
+                exc,
+            )
+            jlog.log_event(
+                "ping_probe_error",
+                router_probe_error=True,
+                external_probe_error=True,
+                errors=[str(exc)],
+            )
+            return
 
         router_ok, router_ping_ms = ping_results.get(
             config.ping_targets.router_lan_ip, (False, None)

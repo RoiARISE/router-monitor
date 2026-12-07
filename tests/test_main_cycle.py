@@ -1626,6 +1626,75 @@ def test_main_exits_with_error_when_ping_missing(tmp_path, capsys):
     assert "ping" in capsys.readouterr().err
 
 
+def test_run_cycle_simple_icmp_path_skips_state_machines_on_oserror():
+    from router_monitor.config import IcmpQualityConfig, QualityMonitorConfig
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = make_config(
+            Path(tmp),
+            quality_monitor=QualityMonitorConfig(
+                icmp=IcmpQualityConfig(count=1, interval_ms=200, external_v6=[]),
+            ),
+        )
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        router_sm = MagicMock()
+        upstream_sm = MagicMock()
+
+        with patch("router_monitor.checkers.subprocess.run", side_effect=OSError("fork failed")):
+            monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog)
+
+        router_sm.tick.assert_not_called()
+        upstream_sm.tick.assert_not_called()
+        entry = json.loads(Path(cfg.logging.events_path).read_text(encoding="utf-8").strip())
+        assert entry["event"] == "ping_probe_error"
+
+
+def test_evaluate_quality_safe_sends_notifications_outside_eval_lock():
+    import threading
+
+    from router_monitor.config import QualityThresholdsConfig
+    from router_monitor.probes import ProbeResult
+    from router_monitor.quality import QualityEvaluator
+
+    lock_was_free_during_notify: list[bool] = []
+
+    def _notifier(msg: str) -> None:
+        # 別スレッドから _QUALITY_EVAL_LOCK が即取得できればロック外で通知されている
+        acquired_box: list[bool] = []
+
+        def _probe_lock() -> None:
+            got = monitor_main._QUALITY_EVAL_LOCK.acquire(blocking=False)
+            acquired_box.append(got)
+            if got:
+                monitor_main._QUALITY_EVAL_LOCK.release()
+
+        t = threading.Thread(target=_probe_lock)
+        t.start()
+        t.join(timeout=2)
+        lock_was_free_during_notify.append(bool(acquired_box and acquired_box[0]))
+
+    ev = QualityEvaluator(
+        thresholds=QualityThresholdsConfig(consecutive_alert=1, consecutive_recover=1),
+        notifier=_notifier,
+    )
+    bad = [
+        ProbeResult(
+            probe_type="icmp_v4",
+            target="1.1.1.1",
+            ok=False,
+            loss_pct=100.0,
+        )
+    ]
+    monitor_main._evaluate_quality_safe(ev, bad, suppress=False, label="icmp")
+    assert lock_was_free_during_notify == [True]
+
+
+def test_parse_iso_datetime_accepts_lowercase_z():
+    dt = monitor_main._parse_iso_datetime("2026-12-07T00:00:00z")
+    assert dt.year == 2026 and dt.tzinfo is not None
+
+
+
 
 
 

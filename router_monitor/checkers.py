@@ -102,7 +102,17 @@ def _parse_ping_rtt(output: str) -> Optional[float]:
     return None
 
 
-def ping_with_rtt(host: str, timeout: int = 2, count: int = 1) -> Tuple[bool, Optional[float]]:
+class PingProbeError(RuntimeError):
+    """ping コマンド自体が実行不能（不在・fork/権限エラー等）であることを示す例外。"""
+
+
+def ping_with_rtt(
+    host: str,
+    timeout: int = 2,
+    count: int = 1,
+    *,
+    raise_on_probe_error: bool = False,
+) -> Tuple[bool, Optional[float]]:
     """`host` へ ICMP echo を送り、(疎通成否, RTT[ms] または None) を返す。"""
     proc_timeout = max(timeout + 2, count * (timeout + 1) + 2)
     try:
@@ -120,9 +130,11 @@ def ping_with_rtt(host: str, timeout: int = 2, count: int = 1) -> Tuple[bool, Op
     except subprocess.TimeoutExpired:
         return False, None
     except FileNotFoundError as exc:
-        raise RuntimeError("'ping' command not found on this system") from exc
+        raise PingProbeError("'ping' command not found on this system") from exc
     except Exception as exc:
         _log.debug("ping_with_rtt failed for %s: %s", host, exc)
+        if raise_on_probe_error:
+            raise PingProbeError(f"ping execution failed for {host}: {exc}") from exc
         return False, None
 
 
@@ -135,6 +147,8 @@ def ping(host: str, timeout: int = 2, count: int = 1) -> bool:
 def ping_targets_parallel(
     hosts: List[str],
     timeout_seconds: int = 2,
+    *,
+    raise_on_probe_error: bool = False,
 ) -> Dict[str, Tuple[bool, Optional[float]]]:
     """複数ホストへ並列で ping を送り、`{host: (ok, rtt_ms)}` を返す。"""
     unique_hosts = list(dict.fromkeys(hosts))
@@ -142,15 +156,28 @@ def ping_targets_parallel(
         return {}
     if len(unique_hosts) == 1:
         host = unique_hosts[0]
+        if raise_on_probe_error:
+            return {host: ping_with_rtt(host, timeout=timeout_seconds, raise_on_probe_error=True)}
         return {host: ping_with_rtt(host, timeout=timeout_seconds)}
 
     max_workers = min(len(unique_hosts), 8)
     results: Dict[str, Tuple[bool, Optional[float]]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_host = {
-            executor.submit(ping_with_rtt, host, timeout=timeout_seconds): host
-            for host in unique_hosts
-        }
+        if raise_on_probe_error:
+            future_to_host = {
+                executor.submit(
+                    ping_with_rtt,
+                    host,
+                    timeout=timeout_seconds,
+                    raise_on_probe_error=True,
+                ): host
+                for host in unique_hosts
+            }
+        else:
+            future_to_host = {
+                executor.submit(ping_with_rtt, host, timeout=timeout_seconds): host
+                for host in unique_hosts
+            }
         for future, host in future_to_host.items():
             results[host] = future.result()
     return results

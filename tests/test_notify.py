@@ -774,6 +774,68 @@ def test_flush_pending_pacing_and_from_config_default():
     from_cfg.close()
 
 
+def test_notifier_thread_safe_send_and_flush_no_lost_pending():
+    import threading
+    import time as _time
+    from datetime import time as dtime
+
+    sent_messages = []
+
+    class SlowFlakyChannel:
+        def __init__(self):
+            self.active_calls = 0
+            self.overlap_detected = False
+
+        def send(self, msg):
+            self.active_calls += 1
+            if self.active_calls > 1:
+                self.overlap_detected = True
+            _time.sleep(0.005)
+            sent_messages.append(msg)
+            self.active_calls -= 1
+            return True
+
+    ch = SlowFlakyChannel()
+    notifier = Notifier(
+        [ch],
+        now_fn=lambda: dtime(10, 0, 0),
+        clock=lambda: 100.0,
+        pacing_seconds=0.0,
+    )
+    for i in range(5):
+        notifier.send(f"queued-{i}", defer_if_offline=True, online=False)
+
+    errors = []
+
+    def _flusher():
+        try:
+            notifier.flush_pending()
+        except Exception as exc:
+            errors.append(exc)
+
+    def _enqueuer():
+        try:
+            for i in range(5):
+                notifier.send(f"concurrent-{i}", defer_if_offline=True, online=False)
+                _time.sleep(0.002)
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_flusher)
+    t2 = threading.Thread(target=_enqueuer)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert not errors
+    assert ch.overlap_detected is False
+    # 並行投入されたアイテムが flush_pending の代入で消失していないこと
+    notifier.flush_pending()
+    assert len(sent_messages) == 10
+
+
+
 
 
 
