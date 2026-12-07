@@ -218,6 +218,13 @@ def ping_detailed(
     else:
         ok = proc.returncode == 0
 
+    probe_error = (
+        not ok
+        and proc.returncode >= 2
+        and transmitted is None
+        and received is None
+    )
+
     if not ok and loss_pct is None:
         loss_pct = 100.0
 
@@ -246,6 +253,7 @@ def ping_detailed(
         metadata=meta,
         ts=ts,
         ts_iso=ts_iso,
+        probe_error=probe_error,
     )
 
 

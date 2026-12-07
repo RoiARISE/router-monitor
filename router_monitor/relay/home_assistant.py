@@ -20,8 +20,9 @@ FAILED 状態へ遷移させる（OFF 後の ON 復旧失敗を示す on_recover
 
 from __future__ import annotations
 
+import threading
 import time
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
 import requests
 
@@ -40,6 +41,7 @@ class HomeAssistantUnreachable(Exception):
 class HomeAssistantAuthError(Exception):
     """HA に到達できたが認証に失敗した場合の例外。"""
 
+    service_called: bool = False
     on_recovery_failed: bool = False
 
 
@@ -227,10 +229,21 @@ class RelayController:
         for attempt in range(1, self.retries + 1):
             last_state = None
             try:
+                try:
+                    self._call_service(service)
+                except HomeAssistantAuthError as exc:
+                    exc.service_called = service_called
+                    raise
+                except Exception:
+                    service_called = True
+                    raise
                 service_called = True
-                self._call_service(service)
                 effective_sleep(2)  # BLE の反映を待つ
-                state = self.get_state()
+                try:
+                    state = self.get_state()
+                except HomeAssistantAuthError as exc:
+                    exc.service_called = True
+                    raise
                 last_state = state
                 if state == target:
                     self.log(
@@ -283,6 +296,7 @@ class RelayController:
         self,
         off_duration: int | None = None,
         sleep_fn: Callable[[float], None] | None = None,
+        stop_event: Optional[threading.Event] = None,
     ) -> None:
         """
         プラグを OFF → 待機 → ON する電源サイクルを実行する。
@@ -303,6 +317,8 @@ class RelayController:
                 self._set_state("off", sleep_fn=effective_sleep)
             except HomeAssistantAuthError as exc:
                 orig_exc = exc
+                if getattr(exc, "service_called", False):
+                    needs_on_recovery = True
                 raise
             except RelayOperationFailed as exc:
                 orig_exc = exc
@@ -315,7 +331,10 @@ class RelayController:
                 raise
             off_succeeded = True
             needs_on_recovery = True
-            effective_sleep(effective_off)
+            if stop_event is not None and sleep_fn is None:
+                stop_event.wait(timeout=effective_off)
+            else:
+                effective_sleep(effective_off)
         finally:
             if needs_on_recovery:
                 try:

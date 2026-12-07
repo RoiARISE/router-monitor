@@ -310,13 +310,27 @@ def test_check_env_detects_dashboard_env_placeholders_and_permissions(tmp_path):
         assert any(".dashboard.env" in m and "パーミッション" in m for m in warn_msgs)
 
 
-def test_check_env_warns_when_power_cycle_worst_case_exceeds_timeout_stop(tmp_path):
+def test_check_env_errors_when_power_cycle_worst_case_exceeds_timeout_stop(tmp_path):
     slow_yaml = VALID_YAML.replace("request_timeout_seconds: 10", "request_timeout_seconds: 60")
     cfg_p, env_p = _prepare(tmp_path, yaml_text=slow_yaml)
     checker = EnvChecker()
     code = checker.run(cfg_p, env_p)
-    assert code == 1
-    assert any("TimeoutStopSec" in r.msg for r in checker.results if r.level == "warn")
+    assert code == 2
+    assert any("TimeoutStopSec" in r.msg for r in checker.results if r.level == "error")
+
+
+def test_check_env_rejects_excessive_off_duration_and_plaintext_wan_ip_url(tmp_path):
+    bad_yaml = (
+        VALID_YAML.replace("off_duration_seconds: 30", "off_duration_seconds: 1000")
+        + "\nquality_monitor:\n  wan_ip:\n    enabled: true\n    v4_url: \"http://api.ipify.org\"\n"
+    )
+    cfg_p, env_p = _prepare(tmp_path, yaml_text=bad_yaml)
+    checker = EnvChecker()
+    code = checker.run(cfg_p, env_p)
+    assert code == 2
+    err_msgs = [r.msg for r in checker.results if r.level == "error"]
+    assert any("off_duration_seconds" in m for m in err_msgs)
+    assert any("wan_ip.v4_url" in m and "https://" in m for m in err_msgs)
 
 
 def test_check_env_warns_on_zero_log_rotation_settings(tmp_path):

@@ -25,7 +25,7 @@ import signal
 import sys
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from datetime import time as dtime
 from pathlib import Path
 from typing import Any, Optional, cast
@@ -57,7 +57,10 @@ from router_monitor.probes import (
 from router_monitor.quality import QualityEvaluator
 from router_monitor.relay.home_assistant import RelayController
 from router_monitor.scheduler import TaskScheduler
-from router_monitor.state_machines.presenter import format_power_cycle_executed
+from router_monitor.state_machines.presenter import (
+    format_power_cycle_executed,
+    format_relay_stuck_off_detected,
+)
 from router_monitor.state_machines.router_sm import RouterState, RouterStateMachine
 from router_monitor.state_machines.upstream_sm import UpstreamState, UpstreamStateMachine
 from router_monitor.stats import (
@@ -496,12 +499,25 @@ def _persist_cycle_batch(
         syslog.warning("failed to persist cycle batch to sqlite: %s", exc)
 
 
-def _run_storage_maintenance(store: SqliteStore, retention_days: int) -> None:
-    """時間・日次ロールアップ集計と古い生サンプルのパージを安全に実行する。"""
+def _run_storage_maintenance(
+    store: SqliteStore,
+    retention_days: int,
+    *,
+    since_ts: Optional[float] = None,
+    since_day: Optional[str] = None,
+    vacuum: bool = False,
+) -> None:
+    """時間・日次ロールアップ集計（増分対応）と古い生サンプルのパージを安全に実行する。"""
     try:
-        store.compute_hourly_rollups()
-        store.compute_daily_rollups()
-        store.purge_old_samples(retention_days)
+        effective_since_ts = (time.time() - 7200.0) if since_ts is None else since_ts
+        effective_since_day = (
+            (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+            if since_day is None
+            else since_day
+        )
+        store.compute_hourly_rollups(since_ts=effective_since_ts)
+        store.compute_daily_rollups(since_day=effective_since_day)
+        store.purge_old_samples(retention_days, vacuum=vacuum)
     except Exception as exc:
         syslog.warning("sqlite maintenance failed: %s", exc)
 
@@ -854,9 +870,6 @@ def run_cycle(
         if isinstance(notify_fn, _OnlineAwareNotifierAdapter):
             notify_fn.online = external_ok
 
-    if external_ok and notifier is not None:
-        notifier.flush_pending()
-
     arp_result = None
     if config.arp.enabled and not router_ok:
         # Diagnostic only. Per design: ARP failures (including the
@@ -919,7 +932,11 @@ def run_cycle(
             return
         reason = command.reason if command is not None else router_sm.reboot_reason
         if command is not None:
-            success = router_sm.execute_power_cycle(command)
+            exec_params = inspect.signature(router_sm.execute_power_cycle).parameters
+            if stop_event is not None and "stop_event" in exec_params:
+                success = router_sm.execute_power_cycle(command, stop_event=stop_event)
+            else:
+                success = router_sm.execute_power_cycle(command)
         else:
             success = router_sm.perform_power_cycle()
         if success:
@@ -947,6 +964,17 @@ def run_cycle(
 
     if is_real_sm and _state_snapshot(router_sm) != before_snapshot:
         _save_persisted_state(_state_file_path(config), router_sm)
+
+    # 状態機械の判定・電源サイクル完了後に保留通知を少量ずつ再送する（監視ループの長時間ブロックを防止）
+    if external_ok and notifier is not None and (stop_event is None or not stop_event.is_set()):
+        try:
+            flush_params = inspect.signature(notifier.flush_pending).parameters
+            if "max_items" in flush_params:
+                notifier.flush_pending(max_items=5)
+            else:
+                notifier.flush_pending()
+        except Exception as exc:
+            syslog.warning("notifier.flush_pending failed: %s", exc)
 
     if scheduler is not None and (stop_event is None or not stop_event.is_set()):
         try:
@@ -982,7 +1010,11 @@ def _maybe_send_daily_report(
         ping_stats = (
             precomputed_ping_stats
             if precomputed_ping_stats is not None
-            else get_daily_ping_stats(config.logging.events_path, yesterday)
+            else get_daily_ping_stats(
+                config.logging.events_path,
+                yesterday,
+                state_events_path=config.logging.state_events_path,
+            )
         )
         reboot_stats = get_reboot_stats(config.logging.reboots_path, yesterday)
         quality_stats = None
@@ -1173,6 +1205,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             try:
                 Path(config.storage.sqlite_path).parent.mkdir(parents=True, exist_ok=True)
                 store = SqliteStore(config.storage.sqlite_path)
+                try:
+                    closed_incidents = store.resolve_stale_open_incidents()
+                    if closed_incidents > 0:
+                        syslog.info(
+                            "resolved %d stale open quality incident(s) on startup",
+                            closed_incidents,
+                        )
+                except Exception as exc:
+                    syslog.warning("failed to resolve stale open incidents: %s", exc)
             except Exception as exc:
                 syslog.warning(
                     "failed to initialize sqlite store (%s): %s",
@@ -1216,6 +1257,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             router_sm.relay_stuck_off = True
             jlog.log_event("startup_ensure_on_failed_marked_stuck_off")
             _save_persisted_state(state_path, router_sm)
+            notifier.send(format_relay_stuck_off_detected(), urgent=True)
+        elif router_sm.relay_stuck_off:
+            jlog.log_event("startup_restored_stuck_off_notifying")
+            notifier.send(format_relay_stuck_off_detected(), urgent=True)
 
         upstream_sm = UpstreamStateMachine.from_config(
             config,
@@ -1260,8 +1305,18 @@ def main(argv: Optional[list[str]] = None) -> int:
             now_time=startup_now.time(),
         )
 
+        if store is not None:
+            _run_storage_maintenance(
+                store,
+                config.storage.raw_retention_days,
+                since_ts=time.time() - 86400.0,
+                since_day=(datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d"),
+                vacuum=False,
+            )
+
         next_tick = time.monotonic() + config.interval_seconds
         next_maintenance = time.monotonic() + _MAINTENANCE_INTERVAL_SECONDS
+        next_vacuum = time.monotonic() + 86400.0
         while not stop_event.is_set():
             now_dt = datetime.now().astimezone()
             _report_date = _maybe_send_daily_report(
@@ -1305,8 +1360,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
 
             if store is not None and time.monotonic() >= next_maintenance:
-                _run_storage_maintenance(store, config.storage.raw_retention_days)
-                next_maintenance = time.monotonic() + _MAINTENANCE_INTERVAL_SECONDS
+                do_vacuum = time.monotonic() >= next_vacuum
+                _run_storage_maintenance(
+                    store,
+                    config.storage.raw_retention_days,
+                    vacuum=do_vacuum,
+                )
+                now_mono = time.monotonic()
+                next_maintenance = now_mono + _MAINTENANCE_INTERVAL_SECONDS
+                if do_vacuum:
+                    next_vacuum = now_mono + 86400.0
 
             wait_sec, next_tick = _compute_next_wait(
                 next_tick, time.monotonic(), config.interval_seconds
@@ -1320,6 +1383,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             except ValueError:
                 sig_name = str(received_signum)
             syslog.info("received %s; shutting down", sig_name)
+
+        if router_sm is not None and router_sm.relay_stuck_off:
+            syslog.warning("shutting down with relay_stuck_off=True; attempting final ensure_on()")
+            if not router_sm.try_recover_stuck_off():
+                syslog.error("final ensure_on() before shutdown failed; plug may remain OFF")
+                if notifier is not None:
+                    notifier.send(format_relay_stuck_off_detected(), urgent=True)
+            _save_persisted_state(state_path, router_sm)
 
         jlog.log_event("monitor_stopped")
         syslog.info("router-monitor stopped")

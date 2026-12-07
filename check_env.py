@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -221,7 +222,7 @@ class EnvChecker:
         worst_sec = estimate_power_cycle_worst_case_seconds(cfg)
         if worst_sec > timeout_stop_sec:
             recommended = worst_sec + 30
-            self.warn(
+            self.error(
                 f"電源サイクルの最悪所要時間見積もり ({worst_sec}秒) が "
                 f"systemd 既定の TimeoutStopSec ({timeout_stop_sec}秒) を超えています",
                 hint=(
@@ -299,9 +300,31 @@ class EnvChecker:
             self.ok(f"{dashboard_env.name} の認証・ホスト設定を確認しました")
 
     def check_external_commands(self, *, arp_enabled: bool = False) -> None:
-        """監視で使用する外部コマンド（ping / arping / nmcli / bluetoothctl）の有無を確認する。"""
+        """監視で使用する外部コマンド（ping / arping / nmcli / bluetoothctl）の有無と実行可否を確認する。"""
         if shutil.which("ping"):
-            self.ok("ping コマンドが利用可能です")
+            try:
+                probe = subprocess.run(
+                    ["ping", "-c", "1", "-W", "1", "--", "127.0.0.1"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=3,
+                )
+                if probe.returncode >= 2:
+                    err_detail = (probe.stderr or "").strip() or f"exit={probe.returncode}"
+                    self.error(
+                        f"ping コマンドの実行テスト (127.0.0.1) に失敗しました: {err_detail}",
+                        hint="ping の権限・file capability (cap_net_raw) または sysctl net.ipv4.ping_group_range を確認してください",
+                    )
+                else:
+                    self.ok("ping コマンドが利用可能です")
+            except OSError as exc:
+                self.error(
+                    f"ping コマンドの実行テストに失敗しました: {exc}",
+                    hint="iputils-ping のインストール状態と実行権限を確認してください",
+                )
+            except subprocess.TimeoutExpired:
+                self.ok("ping コマンドが利用可能です")
         else:
             self.error(
                 "ping コマンドが見つかりません",

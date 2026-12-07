@@ -124,6 +124,8 @@ class RouterStateMachine:
         self._power_cycle_request_since: Optional[float] = None
         # FAILED 通知の重複抑制フラグ（障害セッション中 1 回のみ通知）
         self._failed_notified: bool = False
+        # 実際に障害セッションを観測した場合のみ復旧通知を送るためのフラグ（再起動後の偽復旧通知を防止）
+        self._notify_recovery_pending: bool = False
         # 外部不通の継続時間追跡用 (monotonic timestamp)
         self._external_down_since: Optional[float] = None
         # 再起動の理由 ("router_unresponsive" または "upstream_prolonged")
@@ -338,6 +340,7 @@ class RouterStateMachine:
             if self.relay_stuck_off or self.retry_count > 0 or self.relay_fail_count > 0:
                 self.state = RouterState.FAILED
                 self._failed_since = self.clock()
+                self._notify_recovery_pending = True
                 restored = True
             else:
                 self.log(
@@ -409,6 +412,10 @@ class RouterStateMachine:
                 self._session_start_time = None
             return
         if not router_ok and not external_ok:
+            if not self.host_link_ok():
+                self.fail_count = 0
+                self.log("host_link_down_skipping_router_failure")
+                return
             self.fail_count += 1
             if self.fail_count >= self.fail_threshold:
                 self.reboot_reason = "router_unresponsive"
@@ -446,9 +453,12 @@ class RouterStateMachine:
                 self._cancel_down_to_normal()
                 return
 
-        # 上流長時間不通による再起動要求時にホスト側リンク自体が落ちている場合は中止
-        if self.reboot_reason == "upstream_prolonged" and not self.host_link_ok():
-            self.log("host_link_down_cancelling_upstream_power_cycle")
+        # 理由を問わず、ホスト側 NIC リンク自体が落ちている場合は誤再起動を防止して中止
+        if not self.host_link_ok():
+            if self.reboot_reason == "upstream_prolonged":
+                self.log("host_link_down_cancelling_upstream_power_cycle")
+            else:
+                self.log("host_link_down_cancelling_power_cycle", reason=self.reboot_reason)
             self._cancel_down_to_normal()
             return
 
@@ -572,7 +582,12 @@ class RouterStateMachine:
         self._power_cycle_request_since = self.clock()
         self.log("power_cycle_request_started", attempt=self.retry_count + 1)
 
-    def execute_power_cycle(self, command: Optional[PowerCycleCommand] = None) -> bool:
+    def execute_power_cycle(
+        self,
+        command: Optional[PowerCycleCommand] = None,
+        *,
+        stop_event: Any = None,
+    ) -> bool:
         """
         POWER_CYCLE_REQUEST 状態の保留コマンドを実行する。
         サイクル成功時は POWER_CYCLE_WAIT へ移行し True を、
@@ -593,7 +608,20 @@ class RouterStateMachine:
             raise RuntimeError("relay is not configured")
 
         try:
-            self.relay.power_cycle(off_duration=resolved_cmd.off_duration_seconds)
+            power_cycle_fn: Any = self.relay.power_cycle
+            try:
+                import inspect as _inspect
+
+                accepts_stop = "stop_event" in _inspect.signature(power_cycle_fn).parameters
+            except (TypeError, ValueError):
+                accepts_stop = False
+            if stop_event is not None and accepts_stop:
+                power_cycle_fn(
+                    off_duration=resolved_cmd.off_duration_seconds,
+                    stop_event=stop_event,
+                )
+            else:
+                power_cycle_fn(off_duration=resolved_cmd.off_duration_seconds)
         except Exception as exc:
             self.log("power_cycle_request_failed", error=str(exc))
             self.relay_fail_count += 1
@@ -612,6 +640,7 @@ class RouterStateMachine:
         self.last_reboot_time = self.clock()
         self._cooldown_until = self.clock() + self.cooldown_seconds
         self._external_down_since = None
+        self._notify_recovery_pending = True
         self.state = RouterState.POWER_CYCLE_WAIT
         self.log(
             "power_cycle_request_succeeded",
@@ -639,9 +668,17 @@ class RouterStateMachine:
         try:
             self.relay.ensure_on()
         except Exception as exc:
-            self.log("relay_stuck_off_recovery_failed", error=str(exc))
+            self._stuck_off_recovery_fails = getattr(self, "_stuck_off_recovery_fails", 0) + 1
+            self.log(
+                "relay_stuck_off_recovery_failed",
+                error=str(exc),
+                consecutive_failures=self._stuck_off_recovery_fails,
+            )
+            if self._stuck_off_recovery_fails % 10 == 0:
+                self._send_notify(format_relay_stuck_off_detected(), urgent=True)
             return False
 
+        self._stuck_off_recovery_fails = 0
         self.relay_stuck_off = False
         self.log("relay_stuck_off_recovered")
         self._send_notify(format_relay_stuck_off_recovered())
@@ -661,6 +698,7 @@ class RouterStateMachine:
         self.state = RouterState.FAILED
         self._failed_since = self.clock()
         self._verifying_since = None
+        self._notify_recovery_pending = True
         self.log("entered_failed", retry_count=self.retry_count)
         if not suppress_notify and not self._failed_notified:
             self._send_notify(
@@ -683,6 +721,7 @@ class RouterStateMachine:
         retries = self.retry_count
         relay_fails = self.relay_fail_count
         was_failing = retries > 0 or relay_fails > 0
+        should_notify = self._notify_recovery_pending
 
         self.state = RouterState.NORMAL
         self.fail_count = 0
@@ -690,6 +729,7 @@ class RouterStateMachine:
         self.verify_fail_count = 0
         self._verifying_since = None
         self._failed_notified = False
+        self._notify_recovery_pending = False
         self.reboot_reason = "router_unresponsive"
         self._external_down_since = None
         self._session_start_time = None
@@ -703,7 +743,8 @@ class RouterStateMachine:
                 total_retries=retries,
                 relay_fail_count=relay_fails,
             )
-            self._send_notify(format_router_recovered(retries))
+            if should_notify:
+                self._send_notify(format_router_recovered(retries))
 
     # -- convenience ---------------------------------------------------
 

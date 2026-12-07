@@ -299,6 +299,15 @@ def test_ping_detailed_timeout_and_errors_and_safe_env():
         assert res_os.probe_error is True
         assert res_os.error == "network down"
 
+    with patch(
+        "router_monitor.probes.icmp.subprocess.run",
+        return_value=_completed(2, "", "ping: socket: Operation not permitted"),
+    ):
+        res_rc2 = ping_detailed("1.1.1.1")
+        assert res_rc2.ok is False
+        assert res_rc2.probe_error is True
+        assert "Operation not permitted" in (res_rc2.error or "")
+
     with patch.dict(os.environ, {"DISCORD_WEBHOOK_URL": "https://secret.example/hook"}, clear=False):
         with patch("router_monitor.probes.icmp.subprocess.run", return_value=_completed(1, "")) as mock_run:
             ping_detailed("1.1.1.1")

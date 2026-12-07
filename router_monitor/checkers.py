@@ -119,13 +119,19 @@ def ping_with_rtt(
         result = subprocess.run(
             ["ping", "-c", str(count), "-W", str(timeout), "--", host],
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             env=_safe_subprocess_env(),
             timeout=proc_timeout,
         )
         if result.returncode == 0:
             return True, _parse_ping_rtt(result.stdout)
+        if result.returncode >= 2 and raise_on_probe_error:
+            stderr_msg = result.stderr.strip() if isinstance(result.stderr, str) else ""
+            raise PingProbeError(
+                f"ping exited with code {result.returncode} for {host}: "
+                f"{stderr_msg or 'execution error'}"
+            )
         return False, None
     except subprocess.TimeoutExpired:
         return False, None

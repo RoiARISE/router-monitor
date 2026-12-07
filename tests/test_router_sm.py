@@ -1288,6 +1288,37 @@ def test_export_and_restore_persisted_state_round_trip():
     assert any(ev == "persisted_failed_state_skipped" for ev, _ in logged_events)
 
 
+def test_router_down_does_not_power_cycle_when_host_link_down():
+    sm, _ = make_sm(fail_threshold=2, host_link_ok=lambda: False)
+    for _ in range(5):
+        sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.NORMAL
+    assert sm.awaiting_power_cycle is False
+
+    # すでに DOWN にいる状態でリンクダウンになっても電源サイクルを中止する
+    link_up = [True]
+    sm2, _ = make_sm(fail_threshold=2, host_link_ok=lambda: link_up[0])
+    sm2.tick(router_ok=False, external_ok=False)
+    sm2.tick(router_ok=False, external_ok=False)
+    assert sm2.state == RouterState.DOWN
+    link_up[0] = False
+    sm2.tick(router_ok=False, external_ok=False)
+    assert sm2.state == RouterState.NORMAL
+    assert sm2.awaiting_power_cycle is False
+
+
+def test_restore_normal_state_does_not_send_false_recovery_notification():
+    notifications = []
+    sm, _ = make_sm(notifier=lambda msg, **kw: notifications.append(msg))
+    assert sm.restore_persisted_state({"state": RouterState.NORMAL.value, "retry_count": 2}) is True
+    assert sm.state == RouterState.NORMAL
+    assert sm.retry_count == 2
+
+    sm.tick(router_ok=True, external_ok=True)
+    assert sm.retry_count == 0
+    assert notifications == []
+
+
 def test_restore_persisted_state_guards_future_ntp_timestamps_and_corrupt_values():
     """H-4: NTP 逆行による未来時刻・破損値・期限切れセッションでも安全に無視・クランプすること。"""
     clock = FakeClock(start=100.0)

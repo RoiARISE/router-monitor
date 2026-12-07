@@ -96,7 +96,7 @@ run_node_check() {
 run_check_env() {
     echo "▶ check_env.py --config config.yaml --env .env"
     local rc=0
-    "$SYSTEM_PY" "$PROJECT_DIR/check_env.py" --config "$PROJECT_DIR/config.yaml" --env "$PROJECT_DIR/.env" || rc=$?
+    "$PYTEST_PY" "$PROJECT_DIR/check_env.py" --config "$PROJECT_DIR/config.yaml" --env "$PROJECT_DIR/.env" || rc=$?
     if [ "$rc" -eq 0 ]; then
         ok "check_env.py 正常終了 (exit=0)"
     elif [ "$rc" -eq 1 ]; then
@@ -155,12 +155,16 @@ case "$TARGET" in
         run_check_env
         UNITS=(
             "router-monitor.service"
-            "router-monitor-dashboard.service"
-            "router-monitor-dashboard-local.service"
         )
-        if systemctl is-active --quiet router-monitor-public-push.service 2>/dev/null || systemctl is-enabled --quiet router-monitor-public-push.service 2>/dev/null; then
-            UNITS+=("router-monitor-public-push.service")
-        fi
+        for opt_unit in \
+            "router-monitor-dashboard.service" \
+            "router-monitor-dashboard-local.service" \
+            "router-monitor-public-push.service"
+        do
+            if systemctl is-active --quiet "$opt_unit" 2>/dev/null || systemctl is-enabled --quiet "$opt_unit" 2>/dev/null; then
+                UNITS+=("$opt_unit")
+            fi
+        done
         ;;
 esac
 

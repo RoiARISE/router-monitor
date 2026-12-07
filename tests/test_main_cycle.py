@@ -1694,6 +1694,36 @@ def test_parse_iso_datetime_accepts_lowercase_z():
     assert dt.year == 2026 and dt.tzinfo is not None
 
 
+def test_run_cycle_simple_icmp_path_skips_state_machines_on_exit_code_2():
+    import subprocess as _sp
+
+    from router_monitor.config import IcmpQualityConfig, QualityMonitorConfig
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = make_config(
+            Path(tmp),
+            quality_monitor=QualityMonitorConfig(
+                icmp=IcmpQualityConfig(count=1, interval_ms=200, external_v6=[]),
+            ),
+        )
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        router_sm = MagicMock()
+        upstream_sm = MagicMock()
+        fake_proc = MagicMock(spec=_sp.CompletedProcess)
+        fake_proc.returncode = 2
+        fake_proc.stdout = ""
+        fake_proc.stderr = "ping: socket: Operation not permitted"
+
+        with patch("router_monitor.checkers.subprocess.run", return_value=fake_proc):
+            monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog)
+
+        router_sm.tick.assert_not_called()
+        upstream_sm.tick.assert_not_called()
+        entry = json.loads(Path(cfg.logging.events_path).read_text(encoding="utf-8").strip())
+        assert entry["event"] == "ping_probe_error"
+
+
+
 
 
 

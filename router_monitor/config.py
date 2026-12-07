@@ -671,6 +671,15 @@ def _validate(config: Config, *, require_secrets: bool = True) -> None:
         ],
         problems,
     )
+    # 安全停止（TimeoutStopSec）や物理プラグ放置を防ぐための上限チェック
+    for val, max_val, label in (
+        (config.power_cycle.off_duration_seconds, 600, "power_cycle.off_duration_seconds"),
+        (config.home_assistant.request_timeout_seconds, 120, "home_assistant.request_timeout_seconds"),
+        (config.home_assistant.retries, 10, "home_assistant.retries"),
+        (config.home_assistant.retry_interval_seconds, 60, "home_assistant.retry_interval_seconds"),
+    ):
+        if _is_strict_int(val) and val > max_val:
+            problems.append(f"{label} は {max_val} 以下である必要があります (現在: {val})")
     if (
         _is_strict_int(config.thresholds.upstream_reboot_after_seconds)
         and _is_strict_int(config.thresholds.upstream_reboot_after_seconds_limited)
@@ -857,9 +866,14 @@ def _validate(config: Config, *, require_secrets: bool = True) -> None:
         if not isinstance(url_val, str):
             problems.append(f"quality_monitor.wan_ip.{url_field} は文字列である必要があります")
         elif url_val:
-            if _has_control_chars(url_val) or not _is_valid_http_url(url_val):
+            parsed_wan = urlparse(url_val)
+            if (
+                _has_control_chars(url_val)
+                or parsed_wan.scheme != "https"
+                or not parsed_wan.netloc
+            ):
                 problems.append(
-                    f"quality_monitor.wan_ip.{url_field} は有効な http:// または https:// URL である必要があります"
+                    f"quality_monitor.wan_ip.{url_field} は有効な https:// URL である必要があります"
                 )
     if wan.enabled is True and not (
         (isinstance(wan.v4_url, str) and bool(wan.v4_url.strip()))

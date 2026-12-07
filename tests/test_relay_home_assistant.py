@@ -499,5 +499,70 @@ def test_relay_controller_closes_owned_session():
     mock_close.assert_called_once()
 
 
+def test_power_cycle_turn_off_then_auth_error_still_attempts_turn_on():
+    import pytest
+
+    rc = make_controller(retries=1)
+    post_calls = []
+
+    def fake_post(url, **kwargs):
+        post_calls.append(url)
+        if "turn_off" in url:
+            return _resp(200)
+        # ON 復旧も 401 で失敗する最悪ケース
+        return _resp(401)
+
+    get_calls = 0
+
+    def fake_get(url, **kwargs):
+        nonlocal get_calls
+        get_calls += 1
+        if get_calls == 1:
+            return _resp(200, {"state": "on"})  # check_connectivity
+        return _resp(401)  # turn_off 後の get_state が 401
+
+    with (
+        patch.object(rc._session, "post", side_effect=fake_post),
+        patch.object(rc._session, "get", side_effect=fake_get),
+    ):
+        with pytest.raises(HomeAssistantAuthError) as exc_info:
+            rc.power_cycle(off_duration=1, sleep_fn=lambda _s: None)
+
+    assert any("turn_off" in u for u in post_calls)
+    assert any("turn_on" in u for u in post_calls)
+    assert exc_info.value.on_recovery_failed is True
+
+
+def test_power_cycle_off_wait_interruptible_by_stop_event():
+    import threading
+    import time
+
+    rc = make_controller(retries=1, sleep_fn=lambda _s: None)
+    post_calls = []
+
+    def fake_post(url, **kwargs):
+        post_calls.append(url)
+        return _resp(200)
+
+    states = iter(["on", "off", "on"])
+
+    def fake_get(url, **kwargs):
+        return _resp(200, {"state": next(states)})
+
+    stop_event = threading.Event()
+    stop_event.set()
+    t0 = time.monotonic()
+    with (
+        patch.object(rc._session, "post", side_effect=fake_post),
+        patch.object(rc._session, "get", side_effect=fake_get),
+    ):
+        rc.power_cycle(off_duration=60, stop_event=stop_event)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0
+    assert any("turn_off" in u for u in post_calls)
+    assert any("turn_on" in u for u in post_calls)
+
+
+
 
 
