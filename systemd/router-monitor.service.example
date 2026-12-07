@@ -43,6 +43,8 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictNamespaces=true
 LockPersonality=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
 
 ReadWritePaths=/path/to/router-monitor/data
 

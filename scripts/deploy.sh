@@ -76,11 +76,16 @@ else
     exit 1
 fi
 
-if [ -x "/usr/bin/python3" ]; then
-    SYSTEM_PY="/usr/bin/python3"
-else
-    SYSTEM_PY="$PYTEST_PY"
-fi
+require_pytest() {
+    if ! "$PYTEST_PY" -c "import pytest" &>/dev/null; then
+        err "pytest が見つかりません ($PYTEST_PY)。検証ゲートを実行できません。"
+        echo "  開発用依存を導入してから再実行してください:" >&2
+        echo "    uv sync --frozen --extra dev" >&2
+        echo "  または:" >&2
+        echo "    .venv/bin/pip install -r requirements-dev.txt" >&2
+        exit 1
+    fi
+}
 
 run_node_check() {
     local rel_path="${1:-router_monitor/web/app.js}"
@@ -114,6 +119,7 @@ info "作業ディレクトリ: $PROJECT_DIR"
 # ---------------------------------------------------------------------------
 # 1. 検証ゲート
 # ---------------------------------------------------------------------------
+require_pytest
 case "$TARGET" in
     dashboard)
         run_node_check "router_monitor/web/app.js"
@@ -205,10 +211,11 @@ for unit in "${UNITS[@]}"; do
 done
 
 # ---------------------------------------------------------------------------
-# 4. 起動状態確認
+# 4. 起動状態確認（Type=simple の起動直後クラッシュを見逃さないよう短時間待機）
 # ---------------------------------------------------------------------------
 echo ""
-echo "▶ サービス稼働状態を確認します"
+echo "▶ サービス稼働状態を確認します（起動安定化を 2 秒待機）"
+sleep 2
 for unit in "${UNITS[@]}"; do
     state=$(systemctl is-active "$unit" || true)
     if [ "$state" = "active" ]; then

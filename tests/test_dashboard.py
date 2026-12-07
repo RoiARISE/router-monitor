@@ -499,7 +499,7 @@ logging:
 
 
 def test_basic_and_bearer_auth_and_security_headers(tmp_path, monkeypatch):
-    monkeypatch.setenv("DASHBOARD_BASIC_AUTH", "admin:s3cr3t!")
+    monkeypatch.setenv("DASHBOARD_BASIC_AUTH", "admin:s3cr3t!1")
     monkeypatch.setenv("DASHBOARD_AUTH_TOKEN", "my-secret-token")
 
     cfg = make_config(tmp_path)
@@ -534,7 +534,7 @@ def test_basic_and_bearer_auth_and_security_headers(tmp_path, monkeypatch):
         assert status == 401
 
         # 正しい Basic -> 200
-        good_basic = base64.b64encode(b"admin:s3cr3t!").decode("ascii")
+        good_basic = base64.b64encode(b"admin:s3cr3t!1").decode("ascii")
         status, headers, _ = _http_get(port, "/api/summary", headers={"Authorization": f"Basic {good_basic}"})
         assert status == 200
         assert headers.get("Cache-Control") == "no-store"
@@ -1388,6 +1388,106 @@ def test_dashboard_rejects_get_and_head_with_request_body_headers(tmp_path, monk
             conn2.close()
     finally:
         _stop_server(server, thread)
+
+
+def test_dashboard_auth_min_length_bearer_header_close_and_rate_limit(tmp_path, monkeypatch):
+    import http.client
+
+    monkeypatch.delenv("DASHBOARD_BASIC_AUTH", raising=False)
+    monkeypatch.delenv("DASHBOARD_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("DASHBOARD_REQUIRE_AUTH", raising=False)
+
+    with pytest.raises(ValueError, match="8 文字以上"):
+        dashboard.resolve_auth_config("127.0.0.1", basic_auth="admin:short")
+    with pytest.raises(ValueError, match="8 文字以上"):
+        dashboard.resolve_auth_config("127.0.0.1", auth_token="short")
+
+    cfg = make_config(tmp_path)
+    server, port, thread = _start_server(cfg, auth_token="bearer-only-strong-token")
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/api/summary", headers={"Host": f"127.0.0.1:{port}"})
+            r = conn.getresponse()
+            assert r.status == 401
+            assert r.getheader("WWW-Authenticate") == 'Bearer realm="Router Monitor"'
+            assert (r.getheader("Connection") or "").lower() == "close"
+            r.read()
+        finally:
+            conn.close()
+
+        # 認証失敗上限超過で 429
+        for _ in range(dashboard.AUTH_FAILURE_MAX_ATTEMPTS):
+            server.record_auth_failure("127.0.0.1")
+        status429, headers429, _ = _http_get(port, "/api/summary")
+        assert status429 == 429
+        assert headers429.get("Retry-After") is not None
+    finally:
+        _stop_server(server, thread)
+
+
+def test_quality_timeseries_aggregates_multi_target_and_fills_missing_rollup_span(tmp_path):
+    """複数ターゲットのロールアップが集約され、ロールアップ不足区間が raw samples で補完されること。"""
+    from datetime import datetime, timezone
+
+    from router_monitor.storage.sqlite_store import SqliteStore
+
+    cfg = make_config(tmp_path)
+    db_path = tmp_path / "monitor.db"
+    cfg.storage.enabled = True
+    cfg.storage.sqlite_path = str(db_path)
+
+    now_dt = datetime(2026, 6, 10, 12, 0, 0, tzinfo=timezone.utc)
+    now_ts = now_dt.timestamp()
+    store = SqliteStore(db_path)
+    try:
+        samples = []
+        # 過去 6 日分の raw samples（2ターゲット）を投入
+        for day_offset in range(6):
+            base = now_ts - day_offset * 86400 - 3600
+            samples.append({"ts": base, "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": True, "latency_ms": 10.0, "loss_pct": 0.0})
+            samples.append({"ts": base, "probe_type": "icmp_v4", "target": "8.8.8.8", "ok": True, "latency_ms": 30.0, "loss_pct": 0.0})
+        store.insert_probe_samples(samples)
+        # 直近 24 時間分だけ hourly_rollups を計算（古い 5 日分はロールアップなし）
+        store.compute_hourly_rollups(now_ts - 86400)
+        store.compute_daily_rollups((now_dt.replace(day=9)).strftime("%Y-%m-%d"))
+    finally:
+        store.close()
+
+    svc = dashboard.DashboardService(cfg)
+    resp7 = svc.get_quality_timeseries("icmp_v4", "7d", now=now_dt).data
+    # 直近 1 日分だけでなく 6 日分のデータ範囲が返ること
+    assert len(resp7["points"]) >= 6
+    span_days = (resp7["points"][-1]["ts"] - resp7["points"][0]["ts"]) / 86400.0
+    assert span_days >= 4.5
+
+    resp30 = svc.get_quality_timeseries("icmp_v4", "30d", now=now_dt).data
+    # 同じ日付に対して 2 ターゲット分の重複点が出ないこと（平均 20.0ms に集約）
+    day_ts_list = [p["ts"] for p in resp30["points"]]
+    assert len(day_ts_list) == len(set(day_ts_list))
+
+
+def test_dashboard_service_does_not_cache_transient_db_open_failure(tmp_path):
+    """DB ファイルが存在するのに一時オープン失敗した場合、空データをキャッシュしないこと。"""
+    from unittest.mock import patch
+
+    from router_monitor.storage.sqlite_store import SqliteStore
+
+    cfg = make_config(tmp_path)
+    db_path = tmp_path / "monitor.db"
+    cfg.storage.enabled = True
+    cfg.storage.sqlite_path = str(db_path)
+    with SqliteStore(db_path) as st:
+        st.insert_probe_samples([{"ts": 1_750_000_000.0, "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": True, "latency_ms": 12.0}])
+
+    svc = dashboard.DashboardService(cfg)
+    with patch.object(svc, "_open_ro_store", return_value=None):
+        res_fail = svc.get_quality_overview().data
+        assert res_fail["available"] is False
+
+    # 次回 DB が正常に開ければキャッシュ汚染されず available=True が返る
+    res_ok = svc.get_quality_overview().data
+    assert res_ok["available"] is True
 
 
 

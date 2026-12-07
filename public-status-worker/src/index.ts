@@ -2,6 +2,7 @@ const KV_KEY = "snapshot:latest";
 const MAX_BODY_BYTES = 262_144; // 256 KB
 const KV_CACHE_TTL_SECONDS = 60;
 const MAX_JSON_DEPTH = 16;
+const MAX_ARRAY_LENGTH = 500;
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set([
   "schema_version",
@@ -39,7 +40,7 @@ const IPV6_CANDIDATE_RE =
   /(?<![0-9a-fA-F:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){6}(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?(?::(?:\d{1,3}\.){3}\d{1,3})?)(?![0-9a-fA-F:])/g;
 
 const CSP_HEADER =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'";
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; object-src 'none'";
 
 const SECURITY_HEADERS: Record<string, string> = {
   "Content-Security-Policy": CSP_HEADER,
@@ -222,6 +223,9 @@ function inspectSnapshotTree(value: unknown, path = "$", depth = 0): string | nu
     return null;
   }
   if (Array.isArray(value)) {
+    if (value.length > MAX_ARRAY_LENGTH) {
+      return `snapshot array exceeds maximum length (${MAX_ARRAY_LENGTH}) at ${path}`;
+    }
     for (let i = 0; i < value.length; i++) {
       const hit = inspectSnapshotTree(value[i], `${path}[${i}]`, depth + 1);
       if (hit) return hit;

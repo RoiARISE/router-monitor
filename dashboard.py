@@ -26,6 +26,7 @@ import socket
 import sqlite3
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Type, cast
@@ -89,8 +90,14 @@ CSP_POLICY = (
     "img-src 'self' data:; "
     "connect-src 'self'; "
     "base-uri 'none'; "
-    "object-src 'none'"
+    "object-src 'none'; "
+    "frame-ancestors 'none'"
 )
+
+MIN_DASHBOARD_PASSWORD_LENGTH = 8
+MIN_DASHBOARD_TOKEN_LENGTH = 8
+AUTH_FAILURE_WINDOW_SECONDS = 60.0
+AUTH_FAILURE_MAX_ATTEMPTS = 20
 
 _UNSET = object()
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
@@ -335,12 +342,21 @@ def resolve_auth_config(
                 "DASHBOARD_BASIC_AUTH にテンプレート／ダミーのパスワードは使用できません。"
                 "ランダムなパスワードへ変更してください。"
             )
+        if len(pwd) < MIN_DASHBOARD_PASSWORD_LENGTH:
+            raise ValueError(
+                f"DASHBOARD_BASIC_AUTH のパスワードは {MIN_DASHBOARD_PASSWORD_LENGTH} 文字以上で指定してください。"
+            )
 
-    if token_val is not None and token_val.lower() in _PLACEHOLDER_AUTH_TOKENS:
-        raise ValueError(
-            "DASHBOARD_AUTH_TOKEN にテンプレート／ダミーのトークンは使用できません。"
-            "ランダムなトークンへ変更してください。"
-        )
+    if token_val is not None:
+        if token_val.lower() in _PLACEHOLDER_AUTH_TOKENS:
+            raise ValueError(
+                "DASHBOARD_AUTH_TOKEN にテンプレート／ダミーのトークンは使用できません。"
+                "ランダムなトークンへ変更してください。"
+            )
+        if len(token_val) < MIN_DASHBOARD_TOKEN_LENGTH:
+            raise ValueError(
+                f"DASHBOARD_AUTH_TOKEN は {MIN_DASHBOARD_TOKEN_LENGTH} 文字以上で指定してください。"
+            )
 
     if effective_require_auth and basic_val is None and token_val is None:
         raise ValueError(
@@ -477,6 +493,8 @@ class DashboardServer(ThreadingHTTPServer):
             1, default_max_conn if max_connections is None else max_connections
         )
         self._connection_sem = threading.BoundedSemaphore(self.max_connections)
+        self._auth_fail_lock = threading.Lock()
+        self._auth_failures: Dict[str, List[float]] = {}
 
         if allowed_hosts is None:
             bind_host = server_address[0] if server_address else "127.0.0.1"
@@ -520,6 +538,40 @@ class DashboardServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._connection_sem.release()
+
+    def is_auth_rate_limited(self, client_ip: str) -> bool:
+        """直近ウィンドウ内の認証失敗回数が上限に達しているか判定する。"""
+        now = time.monotonic()
+        cutoff = now - AUTH_FAILURE_WINDOW_SECONDS
+        with self._auth_fail_lock:
+            stamps = [t for t in self._auth_failures.get(client_ip, []) if t > cutoff]
+            if stamps:
+                self._auth_failures[client_ip] = stamps
+            else:
+                self._auth_failures.pop(client_ip, None)
+            return len(stamps) >= AUTH_FAILURE_MAX_ATTEMPTS
+
+    def record_auth_failure(self, client_ip: str) -> None:
+        """認証失敗を記録する（メモリ肥大化防止のため最大 1024 IP を保持）。"""
+        now = time.monotonic()
+        cutoff = now - AUTH_FAILURE_WINDOW_SECONDS
+        with self._auth_fail_lock:
+            if len(self._auth_failures) >= 1024 and client_ip not in self._auth_failures:
+                stale_ips = [
+                    ip for ip, ts_list in self._auth_failures.items()
+                    if not any(t > cutoff for t in ts_list)
+                ]
+                for ip in stale_ips:
+                    self._auth_failures.pop(ip, None)
+                if len(self._auth_failures) >= 1024:
+                    self._auth_failures.pop(next(iter(self._auth_failures)), None)
+            stamps = [t for t in self._auth_failures.get(client_ip, []) if t > cutoff]
+            stamps.append(now)
+            self._auth_failures[client_ip] = stamps
+
+    def clear_auth_failures(self, client_ip: str) -> None:
+        with self._auth_fail_lock:
+            self._auth_failures.pop(client_ip, None)
 
     @staticmethod
     def _stat_fingerprint(path: Path) -> Tuple[int, int]:
@@ -600,6 +652,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         srv = cast(DashboardServer, self.server)
         acquired = srv._concurrency_sem.acquire(blocking=False)
         if not acquired:
+            self.close_connection = True
             logger.warning("Concurrency limit reached (%d), returning 503", srv.max_concurrent)
             try:
                 self._send_json(
@@ -638,8 +691,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 srv.allowed_hosts,
                 allow_private_ip_literals=srv.allow_private_ip_literals,
             ):
+                self.close_connection = True
                 logger.warning("Rejected request with disallowed Host header: %r", host_header)
-                self._send_json({"error": "forbidden host"}, status=403, enable_compression=False)
+                self._send_json(
+                    {"error": "forbidden host"},
+                    status=403,
+                    extra_headers={"Connection": "close"},
+                    enable_compression=False,
+                )
+                return
+
+            client_ip = str(self.client_address[0]) if self.client_address else "unknown"
+            auth_required = srv.basic_auth is not None or srv.auth_token is not None
+            if auth_required and srv.is_auth_rate_limited(client_ip):
+                self.close_connection = True
+                logger.warning("Auth rate limit exceeded from %s on %s", client_ip, self.path)
+                self._send_json(
+                    {"error": "too many authentication failures"},
+                    status=429,
+                    extra_headers={
+                        "Retry-After": str(int(AUTH_FAILURE_WINDOW_SECONDS)),
+                        "Connection": "close",
+                    },
+                    enable_compression=False,
+                )
                 return
 
             if not verify_authorization(
@@ -647,14 +722,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 basic_auth=srv.basic_auth,
                 auth_token=srv.auth_token,
             ):
-                logger.warning("Unauthorized access attempt from %s to %s", self.client_address[0], self.path)
+                self.close_connection = True
+                if auth_required:
+                    srv.record_auth_failure(client_ip)
+                www_auth = (
+                    'Basic realm="Router Monitor"'
+                    if srv.basic_auth is not None
+                    else 'Bearer realm="Router Monitor"'
+                )
+                logger.warning("Unauthorized access attempt from %s to %s", client_ip, self.path)
                 self._send_json(
                     {"error": "unauthorized"},
                     status=401,
-                    extra_headers={"WWW-Authenticate": 'Basic realm="Router Monitor"'},
+                    extra_headers={
+                        "WWW-Authenticate": www_auth,
+                        "Connection": "close",
+                    },
                     enable_compression=False,
                 )
                 return
+            if auth_required:
+                srv.clear_auth_failures(client_ip)
 
             self._dispatch_get(srv)
         except ServiceValidationError as exc:
@@ -688,7 +776,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _dispatch_get(self, srv: DashboardServer) -> None:
         parsed = urlparse(self.path)
-        qs = parse_qs(parsed.query)
+        try:
+            qs = parse_qs(parsed.query, max_num_fields=64)
+        except ValueError as exc:
+            raise ServiceValidationError("too many query parameters") from exc
         path = parsed.path
 
         if path == "/":
@@ -761,6 +852,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
             cache_control="no-store",
             etag=resp.etag,
             extra_headers=resp.extra_headers or None,
+        )
+
+    def send_error(
+        self,
+        code: int,
+        message: Optional[str] = None,
+        explain: Optional[str] = None,
+    ) -> None:
+        """501 等の標準エラー応答にもセキュリティヘッダを付与し Keep-Alive を閉じる。"""
+        self.close_connection = True
+        self._send_json(
+            {"error": message or "request error"},
+            status=code,
+            extra_headers={"Connection": "close"},
+            enable_compression=False,
         )
 
     def _send_security_headers(self, *, cache_control: Optional[str]) -> None:

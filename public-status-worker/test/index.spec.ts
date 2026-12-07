@@ -384,7 +384,28 @@ describe("router-monitor-public-status worker", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Type")).toContain("text/html");
     expect(res.headers.get("Content-Security-Policy")).toContain("default-src 'self'");
+    expect(res.headers.get("Content-Security-Policy")).toContain("object-src 'none'");
     expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(res.headers.get("X-Frame-Options")).toBe("DENY");
+  });
+
+  it("rejects oversized arrays (> 500 elements) in snapshot with 400", async () => {
+    const hugeArraySnapshot = makeValidSnapshot({
+      history: {
+        recent_incidents: Array.from({ length: 501 }, () => ({ kind: "high_latency" })),
+        recent_reboots: [],
+      },
+    });
+    const res = await SELF.fetch("https://status-3.5mbps.net/api/internal/snapshot", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${TEST_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(hugeArraySnapshot),
+    });
+    expect(res.status).toBe(400);
+    const body = await res.json<{ error: string }>();
+    expect(body.error).toContain("exceeds maximum length");
   });
 });

@@ -208,7 +208,7 @@ else
     if [ ! -f "$SERVICE_FILE" ] && [ ! -f "$SERVICE_TEMPLATE" ]; then
         warn "systemd/router-monitor.service およびテンプレートが見つかりませんでした（スキップ）"
     else
-        SYSTEMD_STATUS=$("$VENV_PYTHON" - "$SERVICE_FILE" "$SERVICE_TEMPLATE" "$CURRENT_DIR" "$CURRENT_USER" "$CURRENT_GROUP" <<'PYEOF'
+        SYSTEMD_STATUS=$("$VENV_PYTHON" - "$SERVICE_FILE" "$SERVICE_TEMPLATE" "$CURRENT_DIR" "$CURRENT_USER" "$CURRENT_GROUP" "$VENV_PYTHON" <<'PYEOF'
 import shutil
 import sys
 from pathlib import Path
@@ -218,6 +218,7 @@ template_path = Path(sys.argv[2])
 current_dir = sys.argv[3]
 current_user = sys.argv[4]
 current_group = sys.argv[5]
+python_exec = sys.argv[6]
 
 
 def escape_percent(val: str) -> str:
@@ -240,7 +241,7 @@ else:
     created = True
 
 expected_exec = " ".join([
-    quote_systemd_arg(f"{current_dir}/.venv/bin/python3"),
+    quote_systemd_arg(python_exec),
     quote_systemd_arg(f"{current_dir}/main.py"),
     "--config",
     quote_systemd_arg(f"{current_dir}/config.yaml"),
