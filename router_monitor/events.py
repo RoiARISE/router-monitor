@@ -57,7 +57,7 @@ class EventName(str, Enum):
     RELAY_STUCK_OFF_CLEARED_BY_ROUTER_PING = "relay_stuck_off_cleared_by_router_ping"
     STARTUP_ENSURE_ON_FAILED_MARKED_STUCK_OFF = "startup_ensure_on_failed_marked_stuck_off"
     STARTUP_ENSURE_ON_FAILED_ROUTER_ALIVE = "startup_ensure_on_failed_router_alive"
-    STARTUP_RESTORED_STUCK_OFF_NOTIFYING = "startup_restored_stuck_off_notifying"
+    STARTUP_ENSURE_ON_FAILED_PENDING_CHECK = "startup_ensure_on_failed_pending_check"
     STUCK_OFF_RECOVERY_SKIPPED_DUE_TO_STOP = "stuck_off_recovery_skipped_due_to_stop"
     DISCORD_NOTIFY_FAILED = "discord_notify_failed"
     MISSKEY_NOTIFY_FAILED = "misskey_notify_failed"
@@ -121,7 +121,7 @@ EVENT_META: Dict[str, Dict[str, str]] = {
     EventName.RELAY_STUCK_OFF_CLEARED_BY_ROUTER_PING.value:             {"label": "ルーター応答によりOFF放置解除",  "badge": "badge-green",  "cli_style": "green"},
     EventName.STARTUP_ENSURE_ON_FAILED_MARKED_STUCK_OFF.value:          {"label": "起動時ON確認失敗・OFF放置",      "badge": "badge-red",    "cli_style": "bold_red"},
     EventName.STARTUP_ENSURE_ON_FAILED_ROUTER_ALIVE.value:              {"label": "起動時HA接続失敗（ルーター正常）","badge": "badge-orange", "cli_style": "yellow"},
-    EventName.STARTUP_RESTORED_STUCK_OFF_NOTIFYING.value:               {"label": "起動時OFF放置状態を再通知",      "badge": "badge-red",    "cli_style": "bold_red"},
+    EventName.STARTUP_ENSURE_ON_FAILED_PENDING_CHECK.value:             {"label": "起動時HA接続失敗（起動待ち監視）","badge": "badge-orange", "cli_style": "yellow"},
     EventName.STUCK_OFF_RECOVERY_SKIPPED_DUE_TO_STOP.value:             {"label": "停止中のためOFF放置復旧スキップ","badge": "badge-gray",   "cli_style": "gray"},
     EventName.DISCORD_NOTIFY_FAILED.value:                              {"label": "Discord通知失敗",                "badge": "badge-red",    "cli_style": "red"},
     EventName.MISSKEY_NOTIFY_FAILED.value:                              {"label": "Misskey通知失敗",                "badge": "badge-red",    "cli_style": "red"},

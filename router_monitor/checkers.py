@@ -31,6 +31,18 @@ _ARPING_ERROR_RE = re.compile(
     r"cannot create socket|socket:|failed to get)",
     re.IGNORECASE,
 )
+_PING_NETWORK_ERROR_RE = re.compile(
+    r"(?:network is unreachable|no route to host|cannot assign requested address|"
+    r"name or service not known|temporary failure in name resolution|"
+    r"address family for hostname not supported|unknown host|cannot resolve)",
+    re.IGNORECASE,
+)
+
+
+def is_ping_network_error(stderr: str) -> bool:
+    """ping の終了コード >= 2 がローカル実行不能ではなく、経路消失や DNS 解決失敗など
+    ネットワーク起因エラーであることを判定する（LC_ALL=C 前提）。"""
+    return bool(stderr and _PING_NETWORK_ERROR_RE.search(stderr))
 _DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _SYS_BLUETOOTH_DIR = Path("/sys/class/bluetooth")
 _SYS_RFKILL_DIR = Path("/sys/class/rfkill")
@@ -136,6 +148,8 @@ def ping_with_rtt(
             return True, _parse_ping_rtt(result.stdout)
         if result.returncode >= 2 and raise_on_probe_error:
             stderr_msg = result.stderr.strip() if isinstance(result.stderr, str) else ""
+            if is_ping_network_error(stderr_msg):
+                return False, None
             raise PingProbeError(
                 f"ping exited with code {result.returncode} for {host}: "
                 f"{stderr_msg or 'execution error'}"
@@ -143,6 +157,8 @@ def ping_with_rtt(
         return False, None
     except subprocess.TimeoutExpired:
         return False, None
+    except PingProbeError:
+        raise
     except FileNotFoundError as exc:
         raise PingProbeError("'ping' command not found on this system") from exc
     except Exception as exc:
@@ -163,16 +179,27 @@ def ping_targets_parallel(
     timeout_seconds: int = 2,
     *,
     raise_on_probe_error: bool = False,
+    probe_errors: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Tuple[bool, Optional[float]]]:
-    """複数ホストへ並列で ping を送り、`{host: (ok, rtt_ms)}` を返す。"""
+    """複数ホストへ並列で ping を送り、`{host: (ok, rtt_ms)}` を返す。
+
+    `probe_errors` 辞書を渡した場合は、特定ホストの `PingProbeError` で他ホストの成功結果を
+    巻き添え破棄せず、エラー発生ホストのみ `probe_errors[host]` に記録して `(False, None)` を返す。
+    """
     unique_hosts = list(dict.fromkeys(hosts))
     if not unique_hosts:
         return {}
     if len(unique_hosts) == 1:
         host = unique_hosts[0]
-        if raise_on_probe_error:
-            return {host: ping_with_rtt(host, timeout=timeout_seconds, raise_on_probe_error=True)}
-        return {host: ping_with_rtt(host, timeout=timeout_seconds)}
+        try:
+            if raise_on_probe_error:
+                return {host: ping_with_rtt(host, timeout=timeout_seconds, raise_on_probe_error=True)}
+            return {host: ping_with_rtt(host, timeout=timeout_seconds)}
+        except PingProbeError as exc:
+            if probe_errors is not None:
+                probe_errors[host] = str(exc)
+                return {host: (False, None)}
+            raise
 
     max_workers = min(len(unique_hosts), 8)
     results: Dict[str, Tuple[bool, Optional[float]]] = {}
@@ -193,7 +220,14 @@ def ping_targets_parallel(
                 for host in unique_hosts
             }
         for future, host in future_to_host.items():
-            results[host] = future.result()
+            try:
+                results[host] = future.result()
+            except PingProbeError as exc:
+                if probe_errors is not None:
+                    probe_errors[host] = str(exc)
+                    results[host] = (False, None)
+                else:
+                    raise
     return results
 
 

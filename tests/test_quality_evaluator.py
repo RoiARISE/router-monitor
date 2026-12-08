@@ -238,3 +238,70 @@ quality_monitor:
     )
     sig = ev.evaluate([_icmp("icmp_router", "192.168.0.1", ok=True, lat=50.0)])
     assert sig.rules["router_lan_quality"].active is True
+
+
+def test_resolved_incident_preserves_degraded_summary_and_avoids_loss_peak_pollution(tmp_path):
+    clk = FakeClock(1000.0)
+    store = SqliteStore(tmp_path / "m.db")
+    thr = QualityThresholdsConfig(consecutive_alert=1, consecutive_recover=1, external_rtt_warn_ms=100.0)
+    ev = QualityEvaluator(thr, store=store, clock=clk)
+
+    # All-down ICMP has no latency_ms -> peak_value must remain None (not 100.0% loss)
+    ev.evaluate([_icmp("icmp_v4", "1.1.1.1", ok=False)])
+    inc_open = store.get_open_incidents()[0]
+    assert inc_open["peak_value"] is None
+    assert "不通" in inc_open["summary"]
+
+    clk.advance(60.0)
+    ev.evaluate([_icmp("icmp_v4", "1.1.1.1", ok=True, lat=12.0)])
+    inc_closed = store.get_incidents()[0]
+    assert inc_closed["peak_value"] is None
+    assert "1.1.1.1: 不通" in inc_closed["summary"]
+    assert "復旧 (継続 60秒)" in inc_closed["summary"]
+    store.close()
+
+
+def test_ipv4_only_down_suppresses_duplicate_external_v4_on_degrade_and_recover():
+    clk = FakeClock(2000.0)
+    notes = []
+    thr = QualityThresholdsConfig(consecutive_alert=1, consecutive_recover=1)
+    ev = QualityEvaluator(thr, notifier=notes.append, clock=clk)
+
+    ev.evaluate([
+        _icmp("icmp_v4", "1.1.1.1", ok=False),
+        _icmp("icmp_v6", "2606:4700:4700::1111", ok=True, lat=10.0),
+    ])
+    assert len(notes) == 1
+    assert "IPv4 のみ通信不能" in notes[0]
+
+    clk.advance(90.0)
+    ev.evaluate([
+        _icmp("icmp_v4", "1.1.1.1", ok=True, lat=10.0),
+        _icmp("icmp_v6", "2606:4700:4700::1111", ok=True, lat=10.0),
+    ])
+    assert len(notes) == 2
+    assert "IPv4 のみ通信不能" in notes[1]
+
+
+def test_quality_evaluator_ignores_probe_error_results():
+    """Muse P2-1: probe_error=True のローカル実行失敗は品質悪化カウントに含めないこと。"""
+    from router_monitor.config import QualityThresholdsConfig
+    from router_monitor.probes import ProbeResult
+    from router_monitor.quality import QualityEvaluator
+
+    notified = []
+    ev = QualityEvaluator(
+        QualityThresholdsConfig(consecutive_alert=2, consecutive_recover=2),
+        notifier=notified.append,
+    )
+    err_sample = ProbeResult(
+        probe_type="icmp_v4",
+        target="1.1.1.1",
+        ok=False,
+        loss_pct=100.0,
+        error="ping not found",
+        probe_error=True,
+    )
+    for _ in range(5):
+        ev.evaluate([err_sample])
+    assert notified == []

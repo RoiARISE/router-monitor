@@ -248,6 +248,9 @@ class Notifier:
             False : 夜間保留・オフライン保留で送信見送り、または全チャンネルで送信失敗
         """
         with self._lock:
+            if not self._channels:
+                return True
+
             bypass_quiet = force or urgent
             if self.quiet_hours_enabled and not bypass_quiet:
                 now_time = self.now_fn()
@@ -270,9 +273,6 @@ class Notifier:
                             on_delivered=on_delivered,
                         )
                     return False
-
-            if not self._channels:
-                return True
 
             if defer_if_offline and not online and not force:
                 now_time = self.now_fn()
@@ -330,6 +330,15 @@ class Notifier:
                         on_delivered=on_delivered,
                     )
             return any_succeeded
+
+    def cancel_pending(self, predicate: Callable[[str], bool]) -> int:
+        """保留キュー内の未送信アイテムのうち predicate(message) が True のものを削除し件数を返す。"""
+        with self._lock:
+            before = len(self._pending)
+            if before == 0:
+                return 0
+            self._pending = [it for it in self._pending if not predicate(it.message)]
+            return before - len(self._pending)
 
     def flush_pending(self, *, max_items: Optional[int] = None) -> int:
         """送信失敗・夜間保留・オフライン保留中の通知を再送する。成功した件数を返す。"""

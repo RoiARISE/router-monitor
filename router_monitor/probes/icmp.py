@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Sequence, Tuple
 
-from router_monitor.checkers import _safe_subprocess_env
+from router_monitor.checkers import _safe_subprocess_env, is_ping_network_error
 from router_monitor.probes.types import ProbeResult
 
 _log = logging.getLogger(__name__)
@@ -226,11 +226,13 @@ def ping_detailed(
     else:
         ok = proc.returncode == 0
 
+    stderr_text = proc.stderr.strip() if isinstance(proc.stderr, str) else ""
     probe_error = (
         not ok
         and proc.returncode >= 2
         and transmitted is None
         and received is None
+        and not is_ping_network_error(stderr_text)
     )
 
     if not ok and loss_pct is None:
@@ -238,7 +240,6 @@ def ping_detailed(
 
     error: Optional[str] = None
     if not ok:
-        stderr_text = proc.stderr.strip() if isinstance(proc.stderr, str) else ""
         if stderr_text:
             error = stderr_text
         elif received == 0:

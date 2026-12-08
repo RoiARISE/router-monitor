@@ -1483,3 +1483,51 @@ def test_relay_fail_backoff_and_down_contradictory_escape():
 
 
 
+
+
+def test_stuck_off_recovery_accounts_retry_count_and_respects_max_retry():
+    """P0-2: power_cycle の ON 確認失敗 (on_recovery_failed=True) → 次サイクル ensure_on() 復帰経路でも
+    retry_count と upstream_prolonged 1回制限が計上され、max_retry を貫通しないこと。"""
+    from unittest.mock import MagicMock
+
+    from router_monitor.relay.home_assistant import RelayOperationFailed
+
+    clock = FakeClock()
+    relay = MagicMock()
+    err = RelayOperationFailed("on confirm timed out")
+    err.on_recovery_failed = True
+    relay.power_cycle.side_effect = err
+    relay.ensure_on.return_value = True
+
+    sm, _ = make_sm(
+        clock=clock,
+        relay=relay,
+        fail_threshold=2,
+        cooldown_seconds=30,
+        reboot_lock_seconds=60,
+        max_retry=2,
+        session_reset_seconds=0,
+    )
+
+    for expected_retry in (1, 2):
+        run_failures(sm, 2)
+        sm.tick(router_ok=False, external_ok=False)
+        assert sm.state == RouterState.POWER_CYCLE_REQUEST
+        assert sm.execute_power_cycle() is False
+        assert sm.relay_stuck_off is True
+        # 次サイクルで ensure_on() 成功 -> retry_count が計上され POWER_CYCLE_WAIT へ
+        assert sm.try_recover_stuck_off() is True
+        assert sm.retry_count == expected_retry
+        assert sm.last_recovered_reboot_reason == "router_unresponsive"
+        assert sm.state == RouterState.POWER_CYCLE_WAIT
+        # クールダウン経過 + VERIFYING 失敗 -> DOWN へ戻る
+        clock.advance(60)
+        sm.tick(router_ok=False, external_ok=False)  # -> VERIFYING
+        sm.tick(router_ok=False, external_ok=False)
+        sm.tick(router_ok=False, external_ok=False)  # -> DOWN
+        assert sm.state == RouterState.DOWN
+
+    # max_retry=2 に到達しているため、3 回目の電源サイクルは発行されず FAILED に停止
+    sm.tick(router_ok=False, external_ok=False)
+    assert sm.state == RouterState.FAILED
+    assert relay.power_cycle.call_count == 2

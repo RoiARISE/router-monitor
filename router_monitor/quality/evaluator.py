@@ -38,6 +38,8 @@ class _RuleState:
     incident_id: Optional[int] = None
     target: str = ""
     summary: str = "正常"
+    degraded_summary: str = ""
+    suppressed_notify: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,8 @@ class QualityEvaluator:
 
     # ---- ルール判定ヘルパー ----
     def _is_icmp_bad(self, r: ProbeResult, rtt_warn_ms: float, *, check_jitter: bool) -> bool:
+        if getattr(r, "probe_error", False):
+            return False
         if not r.ok:
             return True
         if r.loss_pct is not None and r.loss_pct >= self._thresholds.packet_loss_warn_pct:
@@ -104,10 +108,7 @@ class QualityEvaluator:
     @staticmethod
     def _icmp_metric(results: Sequence[ProbeResult]) -> Optional[float]:
         lats = [r.latency_ms for r in results if r.latency_ms is not None]
-        if lats:
-            return max(lats)
-        losses = [r.loss_pct for r in results if r.loss_pct is not None]
-        return max(losses) if losses else None
+        return max(lats) if lats else None
 
     @staticmethod
     def _dns_or_http_metric(results: Sequence[ProbeResult]) -> Optional[float]:
@@ -377,6 +378,12 @@ class QualityEvaluator:
                     if st.consecutive_bad >= self._thresholds.consecutive_alert:
                         st.active = True
                         st.degraded_since = now
+                        st.degraded_summary = ev.summary
+                        skip_dup_notify = (
+                            (ev.kind == "external_v4_quality" and suppress_generic_v4)
+                            or (ev.kind == "external_v6_quality" and suppress_generic_v6)
+                        )
+                        st.suppressed_notify = skip_dup_notify
                         st.incident_id = self._safe_open_incident(ev, st.peak_value)
                         self._safe_log(
                             "quality_degraded",
@@ -386,10 +393,6 @@ class QualityEvaluator:
                             peak_value=st.peak_value,
                             summary=ev.summary,
                         )
-                        skip_dup_notify = (
-                            (ev.kind == "external_v4_quality" and suppress_generic_v4)
-                            or (ev.kind == "external_v6_quality" and suppress_generic_v6)
-                        )
                         if not skip_dup_notify:
                             label = _RULE_LABELS.get(ev.kind, ev.kind)
                             _emit_or_defer(f"⚠️ 回線品質悪化 ({label}): {ev.summary}")
@@ -398,6 +401,7 @@ class QualityEvaluator:
                     and st.peak_value is not None
                     and (prev_peak is None or st.peak_value > prev_peak)
                 ):
+                    st.degraded_summary = ev.summary
                     self._safe_update_peak(st.incident_id, st.peak_value, ev.summary)
             else:
                 st.consecutive_bad = 0
@@ -405,7 +409,11 @@ class QualityEvaluator:
                     st.consecutive_good += 1
                     if st.consecutive_good >= self._thresholds.consecutive_recover:
                         duration = max(0.0, now - (st.degraded_since or now))
-                        rec_summary = f"復旧 (継続 {duration:.0f}秒)"
+                        rec_summary = (
+                            f"{st.degraded_summary} / 復旧 (継続 {duration:.0f}秒)"
+                            if st.degraded_summary
+                            else f"復旧 (継続 {duration:.0f}秒)"
+                        )
                         self._safe_resolve_incident(st.incident_id, rec_summary, st.peak_value)
                         self._safe_log(
                             "quality_recovered",
@@ -415,14 +423,17 @@ class QualityEvaluator:
                             peak_value=st.peak_value,
                             summary=rec_summary,
                         )
-                        label = _RULE_LABELS.get(ev.kind, ev.kind)
-                        _emit_or_defer(f"✅ 回線品質復旧 ({label}): 継続 {duration:.0f}秒")
+                        if not st.suppressed_notify:
+                            label = _RULE_LABELS.get(ev.kind, ev.kind)
+                            _emit_or_defer(f"✅ 回線品質復旧 ({label}): 継続 {duration:.0f}秒")
                         st.active = False
                         st.degraded_since = None
                         st.consecutive_good = 0
                         st.peak_value = None
                         st.incident_id = None
                         st.summary = "正常"
+                        st.degraded_summary = ""
+                        st.suppressed_notify = False
                 else:
                     st.consecutive_good = 0
                     st.peak_value = None

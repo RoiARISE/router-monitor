@@ -86,8 +86,10 @@ class UpstreamStateMachine:
         router_ok: bool,
         external_ok: bool,
         nm_connectivity: Optional[str] = None,
+        *,
+        partial_upstream_ok: bool = False,
     ) -> None:
-        if router_ok and not external_ok:
+        if router_ok and not external_ok and not partial_upstream_ok:
             self.fail_count += 1
             if self.fail_count >= self.fail_threshold and self.state != UpstreamState.DOWN:
                 self.state = UpstreamState.DOWN
@@ -107,6 +109,10 @@ class UpstreamStateMachine:
             self.state = UpstreamState.NORMAL
             self.fail_count = 0
             self._notified = False
+        elif router_ok and partial_upstream_ok:
+            # IPv4 のみ不通だが IPv6 が正常な片系断では、完全上流断 (UPSTREAM_DOWN) に遷移させず
+            # QualityEvaluator の専用ルール (ipv4_only_down) に委ねる。
+            self.fail_count = 0
         else:
             # router_ok=False, external_ok=False（ルーターも落ちて全断となった場合）
             # 上流回線が復旧したわけではなく、ルーター障害に悪化した（判定不能）状態。

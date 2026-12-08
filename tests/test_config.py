@@ -941,3 +941,14 @@ quality_monitor:
 def test_phase2_quality_validation(tmp_path, snippet, match):
     with pytest.raises(ValueError, match=match):
         _load_with(tmp_path, "\n" + snippet)
+
+
+def test_estimate_power_cycle_worst_case_includes_off_retries_and_off_duration():
+    """Gemini P3-2: OFF 最終リトライ成功→OFF 保持→ON 全滅経路 (582s) を正確に算出すること。"""
+    from router_monitor.config import estimate_power_cycle_worst_case_seconds
+
+    with tempfile.TemporaryDirectory() as tmp:
+        yaml_35 = VALID_YAML.replace("request_timeout_seconds: 10", "request_timeout_seconds: 35")
+        cfg = load_config(_write(tmp, "c.yaml", yaml_35), _write(tmp, ".env", VALID_ENV))
+        # req_worst=40, per_attempt=82, set_state_worst=3*82+2*5=256, total=40+2*256+30=582
+        assert estimate_power_cycle_worst_case_seconds(cfg) == 582

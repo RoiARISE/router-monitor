@@ -905,6 +905,23 @@ def test_offline_pending_survives_long_outage_and_protects_force_items():
     assert delivered_cb == ["ok"]
 
 
+def test_notifier_with_no_channels_does_not_log_quiet_hours_suppression():
+    from datetime import time as dtime
+
+    logs = []
+    n = Notifier(
+        [],
+        quiet_hours_enabled=True,
+        quiet_hours_start="23:00",
+        quiet_hours_end="07:00",
+        now_fn=lambda: dtime(2, 0),
+        logger=lambda ev, **kw: logs.append((ev, kw)),
+    )
+    assert n.send("should not log suppression") is True
+    assert logs == []
+    assert n._pending == []
+
+
 
 
 

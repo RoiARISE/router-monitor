@@ -52,10 +52,8 @@ def estimate_power_cycle_worst_case_seconds(cfg: "Config") -> int:
     per_attempt = req_worst + 2 + req_worst
     set_state_worst = retries * per_attempt + max(0, retries - 1) * retry_interval
 
-    # OFF 失敗→ON 復旧経路 vs OFF 成功→OFF 保持→ON 復旧最悪経路 の大きい方
-    off_fail_path = req_worst + 2 * set_state_worst
-    off_ok_on_fail_path = req_worst + per_attempt + off_duration + set_state_worst
-    return max(off_fail_path, off_ok_on_fail_path)
+    # OFF が最終リトライで成功→OFF 保持→ON 復旧全失敗（最悪経路）
+    return req_worst + 2 * set_state_worst + off_duration
 
 DiagnosticLevel = Literal["ok", "warn", "error"]
 

@@ -54,6 +54,7 @@ from router_monitor.probes import (
     check_wan_ips,
     http_check,
     ping_targets_detailed,
+    wan_ip_change_key,
 )
 from router_monitor.quality import QualityEvaluator
 from router_monitor.relay.home_assistant import RelayController
@@ -247,7 +248,11 @@ def _acquire_instance_lock(lock_path: Path):
     if fcntl is None:
         return None
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(
+        lock_path,
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
     try:
         lock_file = os.fdopen(fd, "r+", encoding="utf-8")
     except Exception:
@@ -439,13 +444,19 @@ def _should_suppress_quality(
     *,
     router_ok: bool = True,
     external_ok: bool = True,
+    partial_upstream_ok: bool = False,
 ) -> bool:
-    """ルーター障害・上流全断・NIC断中は品質アラートの評価・発報を抑制する。"""
+    """ルーター障害・上流完全全断・NIC断中は品質アラートの評価・発報を抑制する。
+
+    IPv4/IPv6 片系断（partial_upstream_ok=True）は専用ルールで検知したいため抑制しない。
+    """
     if getattr(router_sm, "state", None) != RouterState.NORMAL:
         return True
     if getattr(upstream_sm, "state", None) == UpstreamState.DOWN:
         return True
     if not router_ok and not external_ok:
+        return True
+    if not external_ok and not partial_upstream_ok:
         return True
     if isinstance(router_sm, RouterStateMachine) and not router_sm.host_link_ok():
         return True
@@ -647,7 +658,9 @@ def build_quality_scheduler(
                         store.record_wan_ip(ip_ver, ip_addr, source=src_url)
                     except Exception as exc:
                         syslog.warning("failed to record wan_ip to sqlite: %s", exc)
-                if prev_ip is not None and prev_ip != ip_addr:
+                if prev_ip is not None and (
+                    wan_ip_change_key(prev_ip, ip_ver) != wan_ip_change_key(ip_addr, ip_ver)
+                ):
                     jlog.log_event(
                         "wan_ip_changed",
                         ip_version=ip_ver,
@@ -677,15 +690,38 @@ def run_cycle(
     store: Optional[SqliteStore] = None,
     scheduler: Optional[TaskScheduler] = None,
     quality_evaluator: Optional[QualityEvaluator] = None,
+    cycle_status: Optional[dict[str, bool]] = None,
 ) -> None:
     is_real_sm = isinstance(router_sm, RouterStateMachine)
     before_snapshot = _state_snapshot(router_sm) if is_real_sm else None
+    reboots_to_store: list[dict[str, Any]] = []
+
+    def _record_reboot(reason_val: str) -> None:
+        jlog.log_reboot(
+            attempt=router_sm.retry_count,
+            off_duration_seconds=config.power_cycle.off_duration_seconds,
+            reason=reason_val,
+        )
+        if store is not None:
+            reboots_to_store.append(
+                {
+                    "ts": time.time(),
+                    "attempt": router_sm.retry_count,
+                    "off_duration_seconds": config.power_cycle.off_duration_seconds,
+                    "reason": reason_val,
+                }
+            )
 
     if getattr(router_sm, "relay_stuck_off", False) is True:
         if stop_event is not None and stop_event.is_set():
             jlog.log_event("stuck_off_recovery_skipped_due_to_stop")
             return
-        router_sm.try_recover_stuck_off()
+        recovered = router_sm.try_recover_stuck_off()
+        if recovered:
+            recovered_reason = getattr(router_sm, "last_recovered_reboot_reason", None)
+            if isinstance(recovered_reason, str) and recovered_reason:
+                _record_reboot(recovered_reason)
+                router_sm.last_recovered_reboot_reason = None
         if is_real_sm and _state_snapshot(router_sm) != before_snapshot:
             _save_persisted_state(_state_file_path(config), router_sm)
             before_snapshot = _state_snapshot(router_sm)
@@ -701,8 +737,16 @@ def run_cycle(
 
     if not use_detailed:
         all_hosts = [config.ping_targets.router_lan_ip, *config.ping_targets.external]
+        simple_probe_errors: dict[str, str] = {}
         try:
-            if "raise_on_probe_error" in inspect.signature(ping_targets_parallel).parameters:
+            ptp_params = inspect.signature(ping_targets_parallel).parameters
+            if "raise_on_probe_error" in ptp_params and "probe_errors" in ptp_params:
+                ping_results = ping_targets_parallel(
+                    all_hosts,
+                    raise_on_probe_error=True,
+                    probe_errors=simple_probe_errors,
+                )
+            elif "raise_on_probe_error" in ptp_params:
                 ping_results = ping_targets_parallel(all_hosts, raise_on_probe_error=True)
             else:
                 ping_results = ping_targets_parallel(all_hosts)
@@ -717,6 +761,7 @@ def run_cycle(
                 external_probe_error=True,
                 errors=[str(exc)],
             )
+            _persist_cycle_batch(store, samples_to_store, reboots_to_store)
             return
 
         router_ok, router_ping_ms = ping_results.get(
@@ -734,6 +779,32 @@ def run_cycle(
                 external_host = host
                 break
 
+        router_probe_error = config.ping_targets.router_lan_ip in simple_probe_errors
+        external_probe_error = bool(
+            config.ping_targets.external
+            and not external_ok
+            and all(host in simple_probe_errors for host in config.ping_targets.external)
+        )
+        # ルーター自身が probe_error のとき、またはルーター応答あり＋外部全件 probe_error のときのみ tick スキップ
+        # （ルーター自身が正常プローブで応答なしならルーター障害カウントを止めない）
+        if router_probe_error or (router_ok and external_probe_error):
+            err_list = sorted(set(simple_probe_errors.values()))
+            syslog.error(
+                "ICMP probe execution failed (router_probe_error=%s, external_probe_error=%s, errors=%s); "
+                "skipping state machine tick to avoid false reboot",
+                router_probe_error,
+                external_probe_error,
+                err_list,
+            )
+            jlog.log_event(
+                "ping_probe_error",
+                router_probe_error=router_probe_error,
+                external_probe_error=external_probe_error,
+                errors=err_list,
+            )
+            _persist_cycle_batch(store, samples_to_store, reboots_to_store)
+            return
+
         if store is not None or quality_evaluator is not None:
             now_ts = time.time()
             icmp_probe_results.append(
@@ -744,6 +815,7 @@ def run_cycle(
                     latency_ms=router_ping_ms,
                     loss_pct=0.0 if router_ok else 100.0,
                     ts=now_ts,
+                    probe_error=router_probe_error,
                 )
             )
             for host in config.ping_targets.external:
@@ -756,6 +828,7 @@ def run_cycle(
                         latency_ms=rtt_ms,
                         loss_pct=0.0 if ok else 100.0,
                         ts=now_ts,
+                        probe_error=host in simple_probe_errors,
                     )
                 )
             if store is not None:
@@ -852,7 +925,7 @@ def run_cycle(
             and not external_ok
             and all(res.probe_error for res in primary_ext_results)
         )
-        if router_probe_error or external_probe_error:
+        if router_probe_error or (router_ok and external_probe_error):
             probe_errors = sorted(
                 {
                     res.error
@@ -873,6 +946,7 @@ def run_cycle(
                 external_probe_error=external_probe_error,
                 errors=probe_errors,
             )
+            _persist_cycle_batch(store, samples_to_store, reboots_to_store)
             return
 
         if store is not None:
@@ -880,11 +954,25 @@ def run_cycle(
 
     # ルーター自身が Ping に応答しているなら電源は確実に ON なので、誤判定/残留していた relay_stuck_off を解除する
     if router_ok and getattr(router_sm, "relay_stuck_off", False) is True:
-        router_sm.relay_stuck_off = False
+        if is_real_sm:
+            recovered_reason = router_sm.clear_stuck_off_by_router_ping()
+            if isinstance(recovered_reason, str) and recovered_reason:
+                _record_reboot(recovered_reason)
+                router_sm.last_recovered_reboot_reason = None
+        else:
+            router_sm.relay_stuck_off = False
+        if notifier is not None and hasattr(notifier, "cancel_pending"):
+            stuck_off_msg = format_relay_stuck_off_detected()
+            notifier.cancel_pending(lambda m: stuck_off_msg in m)
         jlog.log_event("relay_stuck_off_cleared_by_router_ping")
         if is_real_sm and _state_snapshot(router_sm) != before_snapshot:
             _save_persisted_state(_state_file_path(config), router_sm)
             before_snapshot = _state_snapshot(router_sm)
+
+    if cycle_status is not None:
+        cycle_status["router_ok"] = router_ok
+        cycle_status["external_ok"] = external_ok
+        cycle_status["partial_upstream_ok"] = partial_upstream_ok
 
     # 最新サイクルのオンライン状態を Notifier アダプタへ反映（外部不通時の通常通知を非同期保留）
     for sm in (router_sm, upstream_sm):
@@ -903,7 +991,10 @@ def run_cycle(
     # H-13: 正常サイクルでは重い nmcli 呼び出しをスキップし、外部不通時のみ実行する
     conn = None if external_ok else nm_connectivity()
 
-    upstream_sm.tick(router_ok, external_ok, nm_connectivity=conn)
+    if partial_upstream_ok and "partial_upstream_ok" in inspect.signature(upstream_sm.tick).parameters:
+        upstream_sm.tick(router_ok, external_ok, nm_connectivity=conn, partial_upstream_ok=True)
+    else:
+        upstream_sm.tick(router_ok, external_ok, nm_connectivity=conn)
     if partial_upstream_ok and "partial_upstream_ok" in inspect.signature(router_sm.tick).parameters:
         router_sm.tick(router_ok, external_ok, connectivity=conn, partial_upstream_ok=True)
     else:
@@ -915,6 +1006,7 @@ def run_cycle(
             upstream_sm,
             router_ok=router_ok,
             external_ok=external_ok,
+            partial_upstream_ok=partial_upstream_ok,
         )
         _evaluate_quality_safe(
             quality_evaluator,
@@ -945,7 +1037,6 @@ def run_cycle(
         **extra_cycle_fields,
     )
 
-    reboots_to_store: list[dict[str, Any]] = []
     command = router_sm.pending_power_cycle_command() if is_real_sm else None
     if command is not None or router_sm.awaiting_power_cycle:
         if stop_event is not None and stop_event.is_set():
@@ -956,6 +1047,10 @@ def run_cycle(
                 _save_persisted_state(_state_file_path(config), router_sm)
             return
         reason = command.reason if command is not None else router_sm.reboot_reason
+        if is_real_sm:
+            # 電源サイクル実行中の SIGKILL / 停電を次回起動時に判別できるよう事前永続化
+            router_sm.power_cycle_in_flight = True
+            _save_persisted_state(_state_file_path(config), router_sm)
         if command is not None:
             exec_params = inspect.signature(router_sm.execute_power_cycle).parameters
             if stop_event is not None and "stop_event" in exec_params:
@@ -965,20 +1060,7 @@ def run_cycle(
         else:
             success = router_sm.perform_power_cycle()
         if success:
-            jlog.log_reboot(
-                attempt=router_sm.retry_count,
-                off_duration_seconds=config.power_cycle.off_duration_seconds,
-                reason=reason,
-            )
-            if store is not None:
-                reboots_to_store.append(
-                    {
-                        "ts": time.time(),
-                        "attempt": router_sm.retry_count,
-                        "off_duration_seconds": config.power_cycle.off_duration_seconds,
-                        "reason": reason,
-                    }
-                )
+            _record_reboot(reason)
             stats = get_reboot_stats(config.logging.reboots_path)
             reason_str = format_reboot_reason_notify(reason)
             router_sm.notify(
@@ -1324,16 +1406,23 @@ def main(argv: Optional[list[str]] = None) -> int:
                 router_alive = False
             if router_alive:
                 router_sm.relay_stuck_off = False
+                router_sm.power_cycle_in_flight = False
                 jlog.log_event("startup_ensure_on_failed_router_alive")
                 _save_persisted_state(state_path, router_sm)
-            else:
+            elif router_sm.relay_stuck_off or router_sm.power_cycle_in_flight:
+                # 前回プロセスが電源サイクル実行中または stuck_off 中に終了していた真の危険ケース
                 router_sm.relay_stuck_off = True
                 jlog.log_event("startup_ensure_on_failed_marked_stuck_off")
                 _save_persisted_state(state_path, router_sm)
                 notifier.send(format_relay_stuck_off_detected(), urgent=True)
-        elif router_sm.relay_stuck_off:
+            else:
+                # 停電復電・ホスト再起動時の HA / ルーター起動待ちでは深夜貫通の偽緊急通知を出さず、
+                # 警告ログのみ記録して通常監視ループへ委ねる。
+                jlog.log_event("startup_ensure_on_failed_pending_check")
+        elif router_sm.relay_stuck_off or router_sm.power_cycle_in_flight:
             # 起動直前の relay.ensure_on() が成功しているため、永続化されていた relay_stuck_off は解消済み
             router_sm.relay_stuck_off = False
+            router_sm.power_cycle_in_flight = False
             jlog.log_event("relay_stuck_off_recovered", source="startup_ensure_on")
             _save_persisted_state(state_path, router_sm)
 
@@ -1349,8 +1438,20 @@ def main(argv: Optional[list[str]] = None) -> int:
             notifier=notify_adapter,
         )
 
+        cycle_status: dict[str, bool] = {
+            "router_ok": True,
+            "external_ok": True,
+            "partial_upstream_ok": False,
+        }
+
         def _suppress_quality() -> bool:
-            return _should_suppress_quality(router_sm, upstream_sm)
+            return _should_suppress_quality(
+                router_sm,
+                upstream_sm,
+                router_ok=cycle_status["router_ok"],
+                external_ok=cycle_status["external_ok"],
+                partial_upstream_ok=cycle_status["partial_upstream_ok"],
+            )
 
         quality_scheduler = build_quality_scheduler(
             config,
@@ -1417,6 +1518,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     cycle_kwargs["scheduler"] = quality_scheduler
                 if quality_evaluator is not None and "quality_evaluator" in run_cycle_params:
                     cycle_kwargs["quality_evaluator"] = quality_evaluator
+                if "cycle_status" in run_cycle_params:
+                    cycle_kwargs["cycle_status"] = cycle_status
                 run_cycle(
                     config,
                     router_sm,
@@ -1447,6 +1550,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 next_maintenance = now_mono + _MAINTENANCE_INTERVAL_SECONDS
                 if do_vacuum:
                     next_vacuum = now_mono + 86400.0
+
+            if not stop_event.is_set() and router_sm is not None:
+                # 直前サイクル完了後の待機に入る時点でリセットし、後続サイクル中の SIGTERM では
+                # シャットダウン時の最終 ensure_on(max_retries=1) 安全弁が確実に機能するようにする
+                router_sm.last_power_cycle_on_recovery_failed = False
 
             wait_sec, next_tick = _compute_next_wait(
                 next_tick, time.monotonic(), config.interval_seconds

@@ -138,6 +138,12 @@ class RouterStateMachine:
         self._down_contradictory_count: int = 0
         # 直近の power_cycle で ON 復旧失敗した直後か（シャットダウン時の二重全リトライ回避用）
         self.last_power_cycle_on_recovery_failed: bool = False
+        # 電源サイクル実行中フラグ（SIGKILL/停電時の起動判定用）
+        self.power_cycle_in_flight: bool = False
+        # ON 確認失敗 (relay_stuck_off) により未計上のまま完了待ちとなっている電源サイクル理由
+        self._unaccounted_power_cycle_reason: Optional[str] = None
+        # 直近の stuck_off 復旧時に計上された再起動理由（main.py での reboots ログ記録用）
+        self.last_recovered_reboot_reason: Optional[str] = None
         # 再起動の理由 ("router_unresponsive" または "upstream_prolonged")
         self.reboot_reason: str = "router_unresponsive"
         # 障害セッション開始時刻
@@ -272,6 +278,8 @@ class RouterStateMachine:
             "retry_count": int(self.retry_count),
             "relay_fail_count": int(self.relay_fail_count),
             "relay_stuck_off": bool(self.relay_stuck_off),
+            "power_cycle_in_flight": bool(self.power_cycle_in_flight),
+            "unaccounted_power_cycle_reason": self._unaccounted_power_cycle_reason,
             "last_reboot_epoch": last_reboot_epoch,
             "session_start_epoch": session_start_epoch,
         }
@@ -339,10 +347,18 @@ class RouterStateMachine:
                 self.relay_fail_count = relay_fail_val
                 restored = True
 
-        # 4. relay_stuck_off (電源 OFF 放置フラグは最優先で復元)
+        # 4. relay_stuck_off / power_cycle_in_flight / unaccounted_power_cycle_reason (電源 OFF 放置フラグは最優先で復元)
         raw_stuck_off = data.get("relay_stuck_off")
         if isinstance(raw_stuck_off, bool):
             self.relay_stuck_off = raw_stuck_off
+            restored = True
+        raw_in_flight = data.get("power_cycle_in_flight")
+        if isinstance(raw_in_flight, bool):
+            self.power_cycle_in_flight = raw_in_flight
+            restored = True
+        raw_unaccounted = data.get("unaccounted_power_cycle_reason")
+        if isinstance(raw_unaccounted, str) and raw_unaccounted.strip():
+            self._unaccounted_power_cycle_reason = raw_unaccounted.strip()
             restored = True
 
         # 5. 非過渡状態 (FAILED) のみ安全に復元
@@ -663,6 +679,7 @@ class RouterStateMachine:
         if self.relay is None:
             raise RuntimeError("relay is not configured")
 
+        self.power_cycle_in_flight = True
         try:
             power_cycle_fn: Any = self.relay.power_cycle
             try:
@@ -679,11 +696,14 @@ class RouterStateMachine:
             else:
                 power_cycle_fn(off_duration=resolved_cmd.off_duration_seconds)
         except Exception as exc:
+            self.power_cycle_in_flight = False
             self.log("power_cycle_request_failed", error=str(exc))
             self.relay_fail_count += 1
             if getattr(exc, "on_recovery_failed", False):
                 self.relay_stuck_off = True
                 self.last_power_cycle_on_recovery_failed = True
+                # 物理 OFF が送出された後の ON 確認失敗であるため、後続の復旧完了時に再起動回数・履歴へ計上する
+                self._unaccounted_power_cycle_reason = resolved_cmd.reason
                 self.log("relay_stuck_off_detected", error=str(exc))
                 self._send_notify(format_relay_stuck_off_detected(), urgent=True)
                 self._enter_failed(suppress_notify=True)
@@ -692,6 +712,8 @@ class RouterStateMachine:
                 self._enter_failed(reason=classify_relay_failure_reason(exc))
             return False
 
+        self.power_cycle_in_flight = False
+        self._unaccounted_power_cycle_reason = None
         self.retry_count += 1
         self.relay_fail_count = 0
         self.last_reboot_time = self.clock()
@@ -712,12 +734,39 @@ class RouterStateMachine:
         """後方互換ラッパ: 現在の POWER_CYCLE_REQUEST コマンドを実行する。"""
         return self.execute_power_cycle()
 
+    def _account_recovered_power_cycle(self) -> Optional[str]:
+        """ON 確認失敗で未計上だった物理電源サイクルを retry_count / upstream 制限へ反映し、理由を返す。"""
+        reason = self._unaccounted_power_cycle_reason
+        if reason is None:
+            return None
+        self._unaccounted_power_cycle_reason = None
+        self.retry_count += 1
+        self.relay_fail_count = 0
+        if reason == "upstream_prolonged":
+            self._upstream_reboot_attempted = True
+        self._notify_recovery_pending = True
+        return reason
+
+    def clear_stuck_off_by_router_ping(self) -> Optional[str]:
+        """ルーターへの Ping 応答により通電が確認された際に relay_stuck_off を安全に解除する。
+        未計上の電源サイクルがあれば計上し、その理由文字列を返す。"""
+        self._stuck_off_recovery_fails = 0
+        self.relay_stuck_off = False
+        self.power_cycle_in_flight = False
+        self.last_power_cycle_on_recovery_failed = False
+        recovered_reason = self._account_recovered_power_cycle()
+        self.last_recovered_reboot_reason = recovered_reason
+        if recovered_reason is not None:
+            self.last_reboot_time = self.clock()
+        return recovered_reason
+
     def try_recover_stuck_off(self, *, max_retries: Optional[int] = None) -> bool:
         """
         relay_stuck_off が真のあいだ、通常の FAILED 待機を待たず最優先で
         relay.ensure_on() を試行する。
         ON 復旧に成功した場合は True を返し、失敗または対象外の場合は False を返す。
         """
+        self.last_recovered_reboot_reason = None
         if not self.relay_stuck_off:
             return False
         if self.relay is None:
@@ -752,13 +801,19 @@ class RouterStateMachine:
 
         self._stuck_off_recovery_fails = 0
         self.relay_stuck_off = False
+        self.power_cycle_in_flight = False
         self.last_power_cycle_on_recovery_failed = False
+        self.last_recovered_reboot_reason = self._account_recovered_power_cycle()
         self.log("relay_stuck_off_recovered")
         self._send_notify(format_relay_stuck_off_recovered())
-        if self.state == RouterState.FAILED:
-            self.last_reboot_time = self.clock()
-            self._cooldown_until = self.clock() + self.cooldown_seconds
+        now_mono = self.clock()
+        self.last_reboot_time = now_mono
+        if self.state in (RouterState.FAILED, RouterState.DOWN, RouterState.SUSPECT):
+            # プラグ ON 復旧直後に DOWN/SUSPECT のまま同サイクルで再び電源 OFF しないよう
+            # ルーター起動待ち (POWER_CYCLE_WAIT) へ遷移させる。
+            self._cooldown_until = now_mono + self.cooldown_seconds
             self._external_down_since = None
+            self.fail_count = 0
             self.state = RouterState.POWER_CYCLE_WAIT
         return True
 
@@ -812,6 +867,8 @@ class RouterStateMachine:
         self.relay_fail_count = 0
         self.retry_count = 0
         self.relay_stuck_off = False
+        self.power_cycle_in_flight = False
+        self._unaccounted_power_cycle_reason = None
         self.last_power_cycle_on_recovery_failed = False
 
         if was_failing:

@@ -383,10 +383,19 @@ def test_stop_signal_handler_is_reentrant_safe_and_does_not_log():
 
 
 def test_main_marks_relay_stuck_off_when_startup_ensure_on_fails():
-    """起動時の relay.ensure_on() が失敗した場合、ルーター無応答なら relay_stuck_off=True、
-    ルーターが応答していれば（単なる HA 起動遅延）relay_stuck_off=False で警告のみ記録すること。"""
+    """起動時の relay.ensure_on() が失敗した場合:
+    - 前回 power_cycle_in_flight=True で落ちていた + ルーター無応答 -> relay_stuck_off=True + 緊急通知
+    - 平常再起動/復電の起動待ち（in_flight=False, stuck_off=False）+ ルーター無応答 -> 偽緊急通知を出さず pending_check 記録
+    - ルーターが応答していれば（単なる HA 起動遅延）-> relay_stuck_off=False で router_alive 記録
+    """
+    from router_monitor.state_machines.router_sm import RouterStateMachine
+
+    # ケース1: 前回電源サイクル実行中に異常終了した状態 (power_cycle_in_flight=True) + ルーター無応答
     with tempfile.TemporaryDirectory() as tmp:
         cfg = make_config(Path(tmp))
+        sm_prev = RouterStateMachine.from_config(cfg)
+        sm_prev.power_cycle_in_flight = True
+        monitor_main._save_persisted_state(monitor_main._state_file_path(cfg), sm_prev)
         captured = {}
 
         def fake_run_cycle(config, router_sm, upstream_sm, jlog, notifier=None, stop_event=None):
@@ -412,6 +421,35 @@ def test_main_marks_relay_stuck_off_when_startup_ensure_on_fails():
         ]
         assert any(e["event"] == "startup_ensure_on_failed_marked_stuck_off" for e in entries)
 
+    # ケース2: 平常再起動/停電復電直後 (in_flight=False) で HA・ルーター双方まだ起動中
+    with tempfile.TemporaryDirectory() as tmp_pend:
+        cfg_p = make_config(Path(tmp_pend))
+        captured_p = {}
+
+        def fake_run_cycle_p(config, router_sm, upstream_sm, jlog, notifier=None, stop_event=None):
+            captured_p["relay_stuck_off"] = router_sm.relay_stuck_off
+            if stop_event is not None:
+                stop_event.set()
+
+        with (
+            patch("sys.argv", ["main.py"]),
+            patch.object(monitor_main, "load_config", return_value=cfg_p),
+            patch.object(monitor_main.RelayController, "ensure_on", side_effect=RuntimeError("HA booting")),
+            patch.object(monitor_main, "ping_with_rtt", return_value=(False, None)),
+            patch.object(monitor_main, "run_cycle", side_effect=fake_run_cycle_p),
+            patch.object(monitor_main.signal, "signal"),
+        ):
+            rc_p = monitor_main.main()
+
+        assert rc_p == 0
+        assert captured_p.get("relay_stuck_off") is False
+        entries_p = [
+            json.loads(line)
+            for line in Path(cfg_p.logging.events_path).read_text(encoding="utf-8").splitlines()
+        ]
+        assert any(e["event"] == "startup_ensure_on_failed_pending_check" for e in entries_p)
+
+    # ケース3: ルーターは応答している（HA のみ一時不通）
     with tempfile.TemporaryDirectory() as tmp2:
         cfg2 = make_config(Path(tmp2))
         captured2 = {}
@@ -1444,6 +1482,93 @@ def test_build_quality_scheduler_persists_dns_http_and_wan_ip():
         notifier.send.assert_not_called()
 
 
+def test_build_quality_scheduler_wan_ip_v6_ignores_same_64_and_detects_prefix_change():
+    from router_monitor.config import QualityMonitorConfig, WanIpQualityConfig
+    from router_monitor.storage import SqliteStore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        cfg = make_config(
+            tmp_path,
+            quality_monitor=QualityMonitorConfig(
+                wan_ip=WanIpQualityConfig(
+                    enabled=True,
+                    interval_seconds=60,
+                    v4_url="",
+                    v6_url="https://api6.ipify.org",
+                    timeout_seconds=2,
+                ),
+            ),
+        )
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        router_sm, upstream_sm = _make_state_machines()
+        notifier = MagicMock()
+
+        with SqliteStore(tmp_path / "m.db") as store:
+            sched = monitor_main.build_quality_scheduler(cfg, store, jlog)
+            assert sched is not None
+            try:
+                with (
+                    patch.object(
+                        monitor_main,
+                        "ping_targets_parallel",
+                        return_value={"192.168.0.1": (True, 1.0), "1.1.1.1": (True, 10.0)},
+                    ),
+                    patch.object(
+                        monitor_main,
+                        "check_wan_ips",
+                        return_value={6: ("2400:4051:2f60:cc00:1111::1", None)},
+                    ),
+                    patch.object(monitor_main, "bluetooth_powered", return_value=True),
+                ):
+                    monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, notifier=notifier, store=store, scheduler=sched)
+
+                # Same /64 rotation -> no wan_ip_changed
+                wan_task = sched.get_task("wan_ip")
+                assert wan_task is not None
+                wan_task.next_run = 0.0
+                with (
+                    patch.object(
+                        monitor_main,
+                        "ping_targets_parallel",
+                        return_value={"192.168.0.1": (True, 1.0), "1.1.1.1": (True, 10.0)},
+                    ),
+                    patch.object(
+                        monitor_main,
+                        "check_wan_ips",
+                        return_value={6: ("2400:4051:2f60:cc00:2222::2", None)},
+                    ),
+                    patch.object(monitor_main, "bluetooth_powered", return_value=True),
+                ):
+                    monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, notifier=notifier, store=store, scheduler=sched)
+
+                # Different /64 prefix -> emits wan_ip_changed with previous_ip anchored
+                wan_task.next_run = 0.0
+                with (
+                    patch.object(
+                        monitor_main,
+                        "ping_targets_parallel",
+                        return_value={"192.168.0.1": (True, 1.0), "1.1.1.1": (True, 10.0)},
+                    ),
+                    patch.object(
+                        monitor_main,
+                        "check_wan_ips",
+                        return_value={6: ("2400:4051:2f60:cc01::9", None)},
+                    ),
+                    patch.object(monitor_main, "bluetooth_powered", return_value=True),
+                ):
+                    monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, notifier=notifier, store=store, scheduler=sched)
+            finally:
+                sched.close()
+
+        events = [json.loads(line) for line in Path(cfg.logging.events_path).read_text(encoding="utf-8").splitlines()]
+        wan_events = [e for e in events if e["event"] == "wan_ip_changed"]
+        assert len(wan_events) == 1
+        assert wan_events[0]["ip_address"] == "2400:4051:2f60:cc01::9"
+        # 同一 /64 ローテーション後も現在アドレスは最新値へ更新されるため直前の実アドレスが記録される
+        assert wan_events[0]["previous_ip"] == "2400:4051:2f60:cc00:2222::2"
+
+
 def test_run_cycle_quality_evaluator_alert_and_recover_without_reboot():
     from router_monitor.config import IcmpQualityConfig, QualityMonitorConfig, QualityThresholdsConfig
     from router_monitor.probes import ProbeResult
@@ -1767,3 +1892,152 @@ def test_run_cycle_simple_icmp_path_skips_state_machines_on_exit_code_2():
 
 
 
+
+
+def test_ping_network_unreachable_does_not_freeze_monitoring_and_partial_dns_fail_keeps_running():
+    """P0-1: ping exit=2 (Network is unreachable) はプローブ実行不能ではなく通常の疎通失敗として
+    ルーター障害カウントが進み、冗長外部ホストの 1 件だけ DNS 失敗しても他ホスト成功で継続すること。"""
+    import subprocess
+
+    from router_monitor.state_machines.router_sm import RouterStateMachine
+    from router_monitor.state_machines.upstream_sm import UpstreamStateMachine
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = make_config(Path(tmp))
+        cfg.thresholds.fail_threshold = 2
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        router_sm = RouterStateMachine.from_config(cfg, host_link_ok=lambda: True, logger=jlog.as_logger_fn())
+        upstream_sm = UpstreamStateMachine.from_config(cfg, logger=jlog.as_logger_fn())
+
+        unreachable_proc = subprocess.CompletedProcess(
+            args=["ping"],
+            returncode=2,
+            stdout="",
+            stderr="ping: connect: Network is unreachable\n",
+        )
+        with (
+            patch("router_monitor.checkers.subprocess.run", return_value=unreachable_proc),
+            patch.object(monitor_main, "nm_connectivity", return_value="none"),
+            patch.object(monitor_main, "bluetooth_powered", return_value=True),
+        ):
+            monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog)
+            monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog)
+
+        assert router_sm.state == RouterState.DOWN
+
+    # 冗長外部ターゲットの 1 つだけ DNS 失敗 (exit 2) しても他ターゲット正常なら external_ok=True
+    with tempfile.TemporaryDirectory() as tmp2:
+        cfg2 = make_config(Path(tmp2))
+        cfg2.ping_targets.external = ["1.1.1.1", "bad.example.invalid"]
+        jlog2 = JsonlLogger(cfg2.logging.events_path, cfg2.logging.reboots_path)
+        router_sm2 = RouterStateMachine.from_config(cfg2, host_link_ok=lambda: True, logger=jlog2.as_logger_fn())
+        upstream_sm2 = UpstreamStateMachine.from_config(cfg2, logger=jlog2.as_logger_fn())
+
+        def fake_subproc(cmd, **kwargs):
+            host = cmd[-1]
+            if host == "bad.example.invalid":
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=2, stdout="", stderr="ping: bad.example.invalid: Temporary failure in name resolution\n"
+                )
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="64 bytes: time=5.0 ms\n", stderr="")
+
+        with (
+            patch("router_monitor.checkers.subprocess.run", side_effect=fake_subproc),
+            patch.object(monitor_main, "bluetooth_powered", return_value=True),
+        ):
+            monitor_main.run_cycle(cfg2, router_sm2, upstream_sm2, jlog2)
+
+        assert router_sm2.state == RouterState.NORMAL
+        entries = [json.loads(line) for line in Path(cfg2.logging.events_path).read_text(encoding="utf-8").splitlines()]
+        ping_evs = [e for e in entries if e["event"] == "ping_cycle"]
+        assert len(ping_evs) == 1
+        assert ping_evs[0]["external_ok"] is True
+
+
+def test_stuck_off_recovery_in_down_state_does_not_immediately_power_cycle_same_cycle():
+    """R-01: DOWN + relay_stuck_off=True で ensure_on() 成功した同サイクルに power_cycle() を再実行しないこと。"""
+    from router_monitor.state_machines.router_sm import RouterStateMachine
+    from router_monitor.state_machines.upstream_sm import UpstreamStateMachine
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = make_config(Path(tmp))
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        relay = MagicMock()
+        relay.ensure_on.return_value = True
+        router_sm = RouterStateMachine.from_config(cfg, relay=relay, logger=jlog.as_logger_fn())
+        router_sm.state = RouterState.DOWN
+        router_sm.relay_stuck_off = True
+        upstream_sm = UpstreamStateMachine.from_config(cfg, logger=jlog.as_logger_fn())
+
+        with (
+            patch.object(
+                monitor_main,
+                "ping_targets_parallel",
+                return_value={"192.168.0.1": (False, None), "1.1.1.1": (False, None), "8.8.8.8": (False, None)},
+            ),
+            patch.object(monitor_main, "nm_connectivity", return_value="none"),
+            patch.object(monitor_main, "bluetooth_powered", return_value=True),
+        ):
+            monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog)
+
+        assert router_sm.relay_stuck_off is False
+        assert router_sm.state == RouterState.POWER_CYCLE_WAIT
+        relay.power_cycle.assert_not_called()
+
+
+def test_quality_suppression_blocks_full_outage_initial_cycles_and_allows_ipv4_only_down():
+    """P1-2 & R-02: 外部完全全断の初動では品質アラートを抑止し、
+    IPv4 全断・IPv6 正常（片系断）では upstream_sm を DOWN にせず ipv4_only_down を発報させること。"""
+    from router_monitor.probes import ProbeResult
+    from router_monitor.quality import QualityEvaluator
+    from router_monitor.state_machines.router_sm import RouterStateMachine
+    from router_monitor.state_machines.upstream_sm import UpstreamStateMachine
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = make_config(Path(tmp))
+        cfg.thresholds.fail_threshold = 6
+        cfg.quality_monitor.icmp.count = 2
+        cfg.quality_monitor.icmp.external_v6 = ["2606:4700:4700::1111"]
+        cfg.quality_monitor.thresholds.consecutive_alert = 2
+        jlog = JsonlLogger(cfg.logging.events_path, cfg.logging.reboots_path)
+        notifications: list[str] = []
+        router_sm = RouterStateMachine.from_config(cfg, host_link_ok=lambda: True, logger=jlog.as_logger_fn())
+        upstream_sm = UpstreamStateMachine.from_config(cfg, logger=jlog.as_logger_fn(), notifier=notifications.append)
+        evaluator = QualityEvaluator.from_config(cfg, logger=jlog.as_logger_fn(), notifier=notifications.append)
+
+        # 外部完全全断（v4・v6 とも NG）の 1〜3 サイクル目: 品質アラートは一切発報しない
+        full_outage = {
+            ("icmp_router", "192.168.0.1"): ProbeResult("icmp_router", "192.168.0.1", True, latency_ms=1.0, loss_pct=0.0),
+            ("icmp_v4", "1.1.1.1"): ProbeResult("icmp_v4", "1.1.1.1", False, loss_pct=100.0),
+            ("icmp_v4", "8.8.8.8"): ProbeResult("icmp_v4", "8.8.8.8", False, loss_pct=100.0),
+            ("icmp_v6", "2606:4700:4700::1111"): ProbeResult("icmp_v6", "2606:4700:4700::1111", False, loss_pct=100.0),
+        }
+        with (
+            patch.object(monitor_main, "ping_targets_detailed", return_value=full_outage),
+            patch.object(monitor_main, "nm_connectivity", return_value="limited"),
+            patch.object(monitor_main, "bluetooth_powered", return_value=True),
+        ):
+            for _ in range(3):
+                monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, quality_evaluator=evaluator)
+        assert notifications == []
+
+        # IPv4 全断・IPv6 正常（片系断）を 8 サイクル (> fail_threshold=6):
+        # upstream_sm は DOWN にならず ipv4_only_down が発報すること
+        v4_only_down = {
+            ("icmp_router", "192.168.0.1"): ProbeResult("icmp_router", "192.168.0.1", True, latency_ms=1.0, loss_pct=0.0),
+            ("icmp_v4", "1.1.1.1"): ProbeResult("icmp_v4", "1.1.1.1", False, loss_pct=100.0),
+            ("icmp_v4", "8.8.8.8"): ProbeResult("icmp_v4", "8.8.8.8", False, loss_pct=100.0),
+            ("icmp_v6", "2606:4700:4700::1111"): ProbeResult("icmp_v6", "2606:4700:4700::1111", True, latency_ms=8.0, loss_pct=0.0),
+        }
+        cfg.quality_monitor.thresholds.consecutive_alert = 7
+        evaluator2 = QualityEvaluator.from_config(cfg, logger=jlog.as_logger_fn(), notifier=notifications.append)
+        with (
+            patch.object(monitor_main, "ping_targets_detailed", return_value=v4_only_down),
+            patch.object(monitor_main, "nm_connectivity", return_value="limited"),
+            patch.object(monitor_main, "bluetooth_powered", return_value=True),
+        ):
+            for _ in range(8):
+                monitor_main.run_cycle(cfg, router_sm, upstream_sm, jlog, quality_evaluator=evaluator2)
+
+        assert upstream_sm.state == UpstreamState.NORMAL
+        assert any("IPv4" in m for m in notifications)
