@@ -1,0 +1,13 @@
+[Unit]
+Description=Router Monitor Public Status Push Timer
+
+[Timer]
+# 起動直後は少し待ってから、その後は前回実行から 180 秒ごとに実行する。
+# .public-status.env の PUBLIC_STATUS_PUSH_INTERVAL_SECONDS と揃えてください。
+OnBootSec=2min
+OnUnitActiveSec=180s
+AccuracySec=1s
+Unit=router-monitor-public-push.service
+
+[Install]
+WantedBy=timers.target

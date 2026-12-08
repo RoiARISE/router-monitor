@@ -395,13 +395,7 @@ def test_load_push_settings_validation() -> None:
         assert got_token == "secret-token"
 
 
-def test_cli_dry_run_makes_no_network_call(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    now = datetime(2026, 12, 4, 10, 30, 0, tzinfo=JST)
-    _seed_full_env(tmp_path, now)
+def _write_cli_config(tmp_path: Path) -> Path:
     cfg_file = tmp_path / "config.yaml"
     cfg_file.write_text(
         f"""
@@ -435,6 +429,17 @@ storage:
 """.strip(),
         encoding="utf-8",
     )
+    return cfg_file
+
+
+def test_cli_dry_run_makes_no_network_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    now = datetime(2026, 12, 4, 10, 30, 0, tzinfo=JST)
+    _seed_full_env(tmp_path, now)
+    cfg_file = _write_cli_config(tmp_path)
 
     def _fail_put(*_a: Any, **_kw: Any) -> Any:
         raise AssertionError("network call must not happen during --dry-run")
@@ -449,6 +454,32 @@ storage:
     assert set(parsed.keys()) == ALLOWED_TOP_LEVEL_KEYS
     assert "192.168.0.1" not in captured.out
     assert "93.184.216.34" not in captured.out
+
+
+def test_cli_once_pushes_exactly_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 12, 4, 10, 30, 0, tzinfo=JST)
+    _seed_full_env(tmp_path, now)
+    cfg_file = _write_cli_config(tmp_path)
+
+    calls: List[Any] = []
+
+    def _fake_push(url: str, token: str, payload: bytes, **_kwargs: Any) -> Any:
+        calls.append((url, token, payload))
+        return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(pub, "push_snapshot", _fake_push)
+    monkeypatch.setenv("PUBLIC_STATUS_PUSH_URL", "https://push.example.net/api/internal/snapshot")
+    monkeypatch.setenv("PUBLIC_STATUS_PUSH_TOKEN", "secret-token-123")
+    monkeypatch.setenv("PUBLIC_STATUS_PUSH_INTERVAL_SECONDS", "180")
+
+    assert pub.main(["--config", str(cfg_file), "--once"]) == 0
+    assert len(calls) == 1
+    assert calls[0][0] == "https://push.example.net/api/internal/snapshot"
+    assert calls[0][1] == "secret-token-123"
+    assert calls[0][2]
 
 
 def test_push_snapshot_headers_and_retries() -> None:

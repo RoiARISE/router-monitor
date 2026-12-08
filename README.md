@@ -339,6 +339,9 @@ ReadWritePaths=/home/username/router_reboot_system/router-monitor/data
 > [!TIP]
 > `setup.sh` を使った場合、テンプレートからの生成とパス置換は自動で行われます（sudo が必要な `cp` と `systemctl` の部分のみ手動）。
 
+> [!NOTE]
+> 各サービステンプレートには、glibc の非メインアリーナ増殖を抑える `Environment=MALLOC_ARENA_MAX=2` が入っています。SQLite のページキャッシュもコード側で小さめに設定しています。メモリ使用量を抑えるための既定値なので、特別な理由がない限り削除しないでください。
+
 ### サービスの有効化と起動
 
 ```bash
@@ -505,6 +508,68 @@ Tailscale を入れていない端末からも独自ドメイン（例: `router.
 
 ---
 
+## 公開ステータスの配信（任意）
+
+Cloudflare Workers の公開ステータスページへスナップショットを送る場合、`publish_public_status.py` を常駐させる `--loop` 運用ではなく、**systemd timer から `--once` を定期実行**する構成を推奨します。常駐プロセスを持たないため、アイドル時のメモリを消費しません。
+
+### 1. 環境ファイルの準備
+
+```bash
+cp .public-status.env.example .public-status.env
+chmod 600 .public-status.env
+# PUBLIC_STATUS_PUSH_URL / PUBLIC_STATUS_PUSH_TOKEN を実際の値に変更
+```
+
+`PUBLIC_STATUS_PUSH_INTERVAL_SECONDS` と、後述する timer の `OnUnitActiveSec` は**必ず同じ値**にしてください（既定 180 秒）。`check_env.py` は、ローカルに生成済みの timer ユニットがある場合、この不一致を警告します。
+
+### 2. systemd ユニットの作成と有効化
+
+```bash
+cp systemd/router-monitor-public-push.service.example systemd/router-monitor-public-push.service
+cp systemd/router-monitor-public-push.timer.example systemd/router-monitor-public-push.timer
+# 各ファイルの WorkingDirectory / ExecStart / User / Group / InaccessiblePaths を環境に合わせて編集
+
+sudo cp systemd/router-monitor-public-push.service /etc/systemd/system/
+sudo cp systemd/router-monitor-public-push.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+
+# 旧 --loop サービスから移行する場合
+sudo systemctl disable --now router-monitor-public-push.service
+
+sudo systemctl enable --now router-monitor-public-push.timer
+```
+
+確認:
+
+```bash
+systemctl list-timers | grep public-push
+journalctl -u router-monitor-public-push.service -n 50
+```
+
+`router-monitor-public-push.service` は oneshot のため、正常終了後は `inactive` になります。異常時は `systemctl status router-monitor-public-push.service` で `Result` を確認してください。
+
+### 3. 手動で 1 回だけ送信する
+
+```bash
+sudo systemctl start router-monitor-public-push.service
+# または
+.venv/bin/python3 publish_public_status.py --config config.yaml --once
+```
+
+### 4. 旧 `--loop` 運用へ戻す
+
+timer を停止し、サービス例を `Type=simple` / `--loop` に戻してから有効化してください。
+
+```bash
+sudo systemctl disable --now router-monitor-public-push.timer
+sudo systemctl enable --now router-monitor-public-push.service
+```
+
+> [!NOTE]
+> `scripts/deploy.sh public-push` は、timer ユニットがインストールされていれば timer を再起動し、未インストールの旧構成では従来どおり service を再起動します。oneshot の正常終了は `inactive` になるため、deploy 後の確認は timer または `Result=success` で行います。
+
+---
+
 ## よくあるエラーと対処法（トラブルシューティング）
 
 ### `python3: command not found`
@@ -636,7 +701,8 @@ sudo systemctl restart router-monitor-dashboard-local.service router-monitor-das
 - `systemd/router-monitor.service.example`: 監視本体用 systemd サービスファイルのテンプレート。
 - `systemd/router-monitor-dashboard.service.example`: 外部プロキシ専用 Web ダッシュボード（`127.0.0.1:8089`・認証必須）用 systemd テンプレート。
 - `systemd/router-monitor-dashboard-local.service.example`: ローカル直アクセス専用 Web ダッシュボード（`127.0.0.1:8088`・無認証）用 systemd テンプレート。
-- `systemd/router-monitor-public-push.service.example`: 公開ステータス定期プッシャー用 systemd テンプレート（任意）。
+- `systemd/router-monitor-public-push.service.example`: 公開ステータス送信用 oneshot サービス（`--once`）の systemd テンプレート（任意）。
+- `systemd/router-monitor-public-push.timer.example`: 公開ステータス送信を定期実行する systemd timer テンプレート（任意）。
 - `systemd/sudoers-router-monitor.example`: `scripts/deploy.sh` 用の最小権限 sudoers テンプレート。
 - `public-status-worker/`: Cloudflare Workers 上の読み取り専用公開ステータスページ（TypeScript / Workers KV / `public/app.js` / Vitest テスト）。
 - `router_monitor/`: アプリケーションのコアロジック。
@@ -686,7 +752,7 @@ bash scripts/deploy.sh public-push
 bash scripts/deploy.sh all
 ```
 
-`all` 指定時は、`router-monitor-public-push.service` が有効化または稼働中（`enabled` / `active`）の環境でのみ再起動対象に含めます。
+`all` 指定時は、`router-monitor-public-push.timer`（旧構成では `.service`）が有効化または稼働中の環境でのみ再起動対象に含めます。`public-push` 単体指定でも、timer がインストール済みなら timer を再起動し、未インストールなら従来の service を再起動します。
 
 ### テスト・静的チェック実行方法
 

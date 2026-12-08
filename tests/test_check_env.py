@@ -349,6 +349,40 @@ def test_check_env_warns_on_zero_log_rotation_settings(tmp_path):
 
 
 
+def test_parse_systemd_interval_seconds():
+    assert check_env.parse_systemd_interval_seconds("180s") == 180
+    assert check_env.parse_systemd_interval_seconds("3min") == 180
+    assert check_env.parse_systemd_interval_seconds("2h") == 7200
+    assert check_env.parse_systemd_interval_seconds("90") == 90
+    assert check_env.parse_systemd_interval_seconds("1min 30s") is None
+
+
+def test_check_env_warns_on_public_push_timer_interval_mismatch(tmp_path):
+    cfg_p, env_p = _prepare(tmp_path)
+    pub_env = tmp_path / ".public-status.env"
+    pub_env.write_text(
+        "PUBLIC_STATUS_PUSH_URL=https://push.example.net/api/internal/snapshot\n"
+        "PUBLIC_STATUS_PUSH_TOKEN=secret-token-123\n"
+        "PUBLIC_STATUS_PUSH_INTERVAL_SECONDS=180\n",
+        encoding="utf-8",
+    )
+    if os.name == "posix":
+        os.chmod(pub_env, 0o600)
+
+    systemd_dir = tmp_path / "systemd"
+    systemd_dir.mkdir()
+    (systemd_dir / "router-monitor-public-push.timer").write_text(
+        "[Timer]\nOnUnitActiveSec=90s\n",
+        encoding="utf-8",
+    )
+
+    checker = EnvChecker()
+    code = checker.run(cfg_p, env_p)
+    assert code == 1
+    warn_msgs = [r.msg for r in checker.results if r.level == "warn"]
+    assert any("送信間隔が不一致" in m for m in warn_msgs)
+
+
 def test_check_env_detects_public_status_env_placeholder_and_permissions(tmp_path):
     cfg_p, env_p = _prepare(tmp_path)
     pub_env = tmp_path / ".public-status.env"

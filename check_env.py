@@ -79,6 +79,27 @@ _PUBLIC_STATUS_PLACEHOLDER_HOSTS = frozenset(
         "status.example.com",
     }
 )
+
+_SYSTEMD_INTERVAL_RE = re.compile(
+    r"^(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?$",
+    re.IGNORECASE,
+)
+
+
+def parse_systemd_interval_seconds(raw: str) -> Optional[int]:
+    """systemd の時間指定（例: 180s / 3min / 2h）を秒に変換する。解釈不能なら None。"""
+    match = _SYSTEMD_INTERVAL_RE.match(raw.strip())
+    if match is None:
+        return None
+    value = int(match.group(1))
+    unit = (match.group(2) or "s").lower()
+    if unit in ("s", "sec", "secs", "second", "seconds"):
+        return value
+    if unit in ("m", "min", "mins", "minute", "minutes"):
+        return value * 60
+    return value * 3600
+
+
 _TIMEOUT_STOP_SEC_RE = re.compile(r"^\s*TimeoutStopSec\s*=\s*(\d+)\s*$")
 
 
@@ -335,7 +356,7 @@ class EnvChecker:
 
             from publish_public_status import load_push_settings
 
-            push_url, _token, _interval = load_push_settings(
+            push_url, _token, push_interval = load_push_settings(
                 env_map,
                 require_push_credentials=True,
             )
@@ -346,6 +367,7 @@ class EnvChecker:
                     hint="実際の Cloudflare Worker URL へ書き換えてください",
                 )
                 has_issue = True
+            self._check_public_push_timer_interval(Path(env_path).parent, push_interval)
         except ValueError as exc:
             self.error(
                 f"{pub_env} の公開ステータス送信設定に問題があります: {exc}",
@@ -355,6 +377,46 @@ class EnvChecker:
 
         if not has_issue:
             self.ok(f"{pub_env.name} のパーミッション・送信設定を確認しました")
+
+    def _check_public_push_timer_interval(self, base_dir: Path, push_interval: int) -> None:
+        """ローカル生成済みの timer ユニットがあれば、送信間隔の不一致を警告する。"""
+        timer_path = base_dir / "systemd" / "router-monitor-public-push.timer"
+        if not timer_path.is_file():
+            return
+        try:
+            text = timer_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            self.warn(f"{timer_path} を読み込めませんでした: {exc}")
+            return
+
+        raw_interval: Optional[str] = None
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            if stripped.startswith("OnUnitActiveSec="):
+                raw_interval = stripped.split("=", 1)[1].strip()
+                break
+        if not raw_interval:
+            return
+
+        timer_seconds = parse_systemd_interval_seconds(raw_interval)
+        if timer_seconds is None:
+            self.warn(
+                f"{timer_path.name} の OnUnitActiveSec を解釈できません: {raw_interval!r}",
+                hint="例: OnUnitActiveSec=180s",
+            )
+            return
+        if timer_seconds != push_interval:
+            self.warn(
+                "公開ステータスの送信間隔が不一致です "
+                f"(PUBLIC_STATUS_PUSH_INTERVAL_SECONDS={push_interval}s, "
+                f"timer OnUnitActiveSec={timer_seconds}s)",
+                hint=(
+                    "systemd/router-monitor-public-push.timer の OnUnitActiveSec と "
+                    ".public-status.env の PUBLIC_STATUS_PUSH_INTERVAL_SECONDS を同じ値にしてください"
+                ),
+            )
 
     def check_external_commands(self, *, arp_enabled: bool = False) -> None:
         """監視で使用する外部コマンド（ping / arping / nmcli / bluetoothctl）の有無と実行可否を確認する。"""

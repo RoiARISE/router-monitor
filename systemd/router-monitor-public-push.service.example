@@ -4,23 +4,31 @@ After=network-online.target router-monitor.service
 Wants=network-online.target
 
 [Service]
-Type=simple
+# 常駐せず、systemd timer から 1 回だけ実行する（--once）。
+# 常駐プロセスを持たないため、アイドル時のメモリ消費をなくせる。
+Type=oneshot
 
 # ========================================================================
 # 公開ステータスページ (Cloudflare Workers) への定期スナップショット送信
 # 以下のパス・ユーザー名を自分の環境に合わせて書き換えてください。
 # 送信先 URL / トークン / 送信間隔は .public-status.env (chmod 600) に記述します。
+# 実行間隔は systemd/router-monitor-public-push.timer.example の OnUnitActiveSec で
+# 指定し、PUBLIC_STATUS_PUSH_INTERVAL_SECONDS と揃えてください。
 # ========================================================================
 
 WorkingDirectory=/path/to/router-monitor
 EnvironmentFile=/path/to/router-monitor/.public-status.env
 Environment=PYTHONUNBUFFERED=1
+# glibc の非メインアリーナ増殖を抑える
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/path/to/router-monitor/.venv/bin/python3 /path/to/router-monitor/publish_public_status.py \
     --config /path/to/router-monitor/config.yaml \
-    --loop
+    --once
 
-Restart=always
-RestartSec=15
+# リトライはスクリプト内部で行う。timer の次回実行に任せるため自動再起動はしない。
+Restart=no
+# スナップショット生成 + push リトライ (最大 3 回) を見込んだ上限
+TimeoutStartSec=120
 
 User=your_user
 Group=your_user
@@ -39,6 +47,3 @@ RestrictNamespaces=true
 LockPersonality=true
 # 監視本体 (.env) およびローカルダッシュボード (.dashboard.env) の秘密情報を遮断する
 InaccessiblePaths=-/path/to/router-monitor/.env -/path/to/router-monitor/.dashboard.env
-
-[Install]
-WantedBy=multi-user.target

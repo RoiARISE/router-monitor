@@ -127,6 +127,20 @@ run_service_env_check() {
     fi
 }
 
+detect_public_push_unit() {
+    local timer_unit="router-monitor-public-push.timer"
+    if command -v systemctl &>/dev/null \
+        && systemctl list-unit-files --type=timer --no-legend "$timer_unit" 2>/dev/null \
+            | grep -q "^${timer_unit}"; then
+        printf '%s\n' "$timer_unit"
+    else
+        # 旧構成 (--loop 常駐サービス) との互換
+        printf '%s\n' "router-monitor-public-push.service"
+    fi
+}
+
+PUBLIC_PUSH_UNIT="$(detect_public_push_unit)"
+
 echo ""
 echo -e "${C_BOLD}router-monitor デプロイを開始します (target=${TARGET}, dry_run=${DRY_RUN})${C_RESET}"
 info "作業ディレクトリ: $PROJECT_DIR"
@@ -166,7 +180,7 @@ case "$TARGET" in
         ok "public-push 関連テスト通過"
         run_service_env_check "public-push"
         UNITS=(
-            "router-monitor-public-push.service"
+            "$PUBLIC_PUSH_UNIT"
         )
         ;;
     all)
@@ -182,7 +196,7 @@ case "$TARGET" in
         for opt_unit in \
             "router-monitor-dashboard.service" \
             "router-monitor-dashboard-local.service" \
-            "router-monitor-public-push.service"
+            "$PUBLIC_PUSH_UNIT"
         do
             if systemctl is-active --quiet "$opt_unit" 2>/dev/null || systemctl is-enabled --quiet "$opt_unit" 2>/dev/null; then
                 UNITS+=("$opt_unit")
@@ -235,8 +249,18 @@ echo "▶ サービス稼働状態を確認します（起動安定化を 2 秒�
 sleep 2
 for unit in "${UNITS[@]}"; do
     state=$(systemctl is-active "$unit" || true)
+    unit_type=$(systemctl show -p Type --value "$unit" 2>/dev/null || true)
     if [ "$state" = "active" ]; then
         ok "$unit: active"
+    elif [ "$unit_type" = "oneshot" ]; then
+        # oneshot は正常終了後 inactive になるため、Result で判定する
+        result=$(systemctl show -p Result --value "$unit" 2>/dev/null || true)
+        if [ "$result" = "success" ]; then
+            ok "$unit: oneshot 正常終了 (inactive)"
+        else
+            err "$unit の実行結果が異常です: state=$state result=${result:-unknown}"
+            exit 1
+        fi
     else
         err "$unit の状態が異常です: $state"
         exit 1
