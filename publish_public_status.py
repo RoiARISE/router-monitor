@@ -32,6 +32,7 @@ from router_monitor.public_snapshot import (
 
 MIN_PUSH_INTERVAL_SECONDS = 90
 RECOMMENDED_MIN_INTERVAL_SECONDS = 120
+MAX_PUSH_INTERVAL_SECONDS = 86_400
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 15
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BACKOFF_SECONDS = 2.0
@@ -40,6 +41,7 @@ _BEARER_TOKEN_RE = re.compile(r"(?i)(Bearer\s+)[^\s'\"\\,;]+")
 _PLACEHOLDER_PUSH_TOKENS = frozenset(
     {
         "change-me-to-a-long-random-token",
+        "replace-with-random-token",
         "change-me",
         "changeme",
         "your-token",
@@ -79,6 +81,11 @@ def parse_push_interval(
     if interval <= 0:
         raise ValueError(
             f"PUBLIC_STATUS_PUSH_INTERVAL_SECONDS は正の整数である必要があります: {interval}"
+        )
+
+    if interval > MAX_PUSH_INTERVAL_SECONDS:
+        raise ValueError(
+            f"PUBLIC_STATUS_PUSH_INTERVAL_SECONDS は {MAX_PUSH_INTERVAL_SECONDS} 秒以下である必要があります: {interval}"
         )
 
     if interval < MIN_PUSH_INTERVAL_SECONDS:

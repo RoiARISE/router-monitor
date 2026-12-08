@@ -146,14 +146,27 @@ def parse_dns_response(
     return answers
 
 
-def _resolve_udp_target(server: str, port: int) -> Tuple[int, Tuple[object, ...]]:
+def _resolve_udp_target(
+    server: str,
+    port: int,
+    *,
+    timeout: float = 2.0,
+) -> Tuple[int, Tuple[object, ...]]:
     try:
         addr = ipaddress.ip_address(server)
         if addr.version == 6:
             return socket.AF_INET6, (server, port, 0, 0)
         return socket.AF_INET, (server, port)
     except ValueError:
-        infos = socket.getaddrinfo(server, port, type=socket.SOCK_DGRAM)
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        fut = pool.submit(socket.getaddrinfo, server, port, type=socket.SOCK_DGRAM)
+        try:
+            infos = fut.result(timeout=max(0.1, float(timeout)))
+        except concurrent.futures.TimeoutError as exc:
+            fut.cancel()
+            raise socket.timeout(f"DNS server resolution timeout for {server}") from exc
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         if not infos:
             raise OSError(f"cannot resolve DNS server: {server}") from None
         family, _, _, _, sockaddr = infos[0]
@@ -175,7 +188,7 @@ def dns_query(
     try:
         txid, query_pkt = encode_dns_query(domain, rtype)
         expected_qtype = _QTYPE_MAP[rtype]
-        family, sockaddr = _resolve_udp_target(server, port)
+        family, sockaddr = _resolve_udp_target(server, port, timeout=timeout)
     except Exception as exc:
         return ProbeResult(
             probe_type=probe_type,

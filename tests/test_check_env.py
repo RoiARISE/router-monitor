@@ -352,7 +352,11 @@ def test_check_env_warns_on_zero_log_rotation_settings(tmp_path):
 def test_check_env_detects_public_status_env_placeholder_and_permissions(tmp_path):
     cfg_p, env_p = _prepare(tmp_path)
     pub_env = tmp_path / ".public-status.env"
-    pub_env.write_text("PUBLIC_STATUS_PUSH_TOKEN=replace-with-random-token\n", encoding="utf-8")
+    pub_env.write_text(
+        "PUBLIC_STATUS_PUSH_URL=https://status.example.com/api/internal/snapshot\n"
+        "PUBLIC_STATUS_PUSH_TOKEN=change-me-to-a-long-random-token\n",
+        encoding="utf-8",
+    )
     if os.name == "posix":
         os.chmod(pub_env, 0o644)
 
@@ -361,6 +365,26 @@ def test_check_env_detects_public_status_env_placeholder_and_permissions(tmp_pat
     assert code == 2
     err_msgs = [r.msg for r in checker.results if r.level == "error"]
     warn_msgs = [r.msg for r in checker.results if r.level == "warn"]
-    assert any("PUBLIC_STATUS_PUSH_TOKEN" in m for m in err_msgs)
+    assert any("PUBLIC_STATUS_PUSH_TOKEN" in m or "公開ステータス送信設定" in m for m in err_msgs)
     if os.name == "posix":
         assert any(".public-status.env" in m and "パーミッション" in m for m in warn_msgs)
+
+
+def test_check_env_rejects_unedited_example_env_templates(tmp_path):
+    """実際の .public-status.env.example / .dashboard.env.example を無編集コピーした際に必ず error になること。"""
+    repo_root = Path(__file__).resolve().parent.parent
+    cfg_p, env_p = _prepare(tmp_path)
+    (tmp_path / ".public-status.env").write_text(
+        (repo_root / ".public-status.env.example").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (tmp_path / ".dashboard.env").write_text(
+        (repo_root / ".dashboard.env.example").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    checker = EnvChecker()
+    code = checker.run(cfg_p, env_p)
+    assert code == 2
+    err_msgs = [r.msg for r in checker.results if r.level == "error"]
+    assert any(".public-status.env" in m for m in err_msgs)
+    assert any(".dashboard.env" in m for m in err_msgs)

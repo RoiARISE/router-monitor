@@ -340,3 +340,45 @@ def test_parse_dns_response_rejects_truncated_tc_flag():
 def test_parse_wan_ip_response_skips_invalid_ip_line_and_falls_back():
     body = "ip=unknown\nip=203.0.113.42\n"
     assert parse_wan_ip_response(body, 4) == "203.0.113.42"
+
+
+def test_wan_ip_change_key_v4_v6_prefix_and_invalid():
+    from router_monitor.probes import wan_ip_change_key
+
+    assert wan_ip_change_key("203.0.113.10", 4) == "203.0.113.10"
+    assert wan_ip_change_key("203.0.113.11", 4) == "203.0.113.11"
+
+    # IPv6 temporary address rotation within the same /64 shares the same key
+    assert (
+        wan_ip_change_key("2400:4051:2f60:cc00:5061:59e2:2e45:6efc", 6)
+        == "2400:4051:2f60:cc00::/64"
+    )
+    assert (
+        wan_ip_change_key("2400:4051:2f60:cc00:e8c9:9ff6:a21f:f258", 6)
+        == "2400:4051:2f60:cc00::/64"
+    )
+    # Different /64 prefix produces a different key
+    assert (
+        wan_ip_change_key("2400:4051:2f60:cc01::1", 6)
+        == "2400:4051:2f60:cc01::/64"
+    )
+
+    # Malformed input falls back to stripped string
+    assert wan_ip_change_key(" not-an-ip ", 6) == "not-an-ip"
+
+
+def test_dns_query_times_out_when_getaddrinfo_hangs():
+    """Muse P1-5: ホスト名 DNS サーバー解決の getaddrinfo がハングしても timeout 以内に復帰すること。"""
+    import time
+
+    def slow_getaddrinfo(*args, **kwargs):
+        time.sleep(2.0)
+        return []
+
+    t0 = time.monotonic()
+    with patch("router_monitor.probes.dns.socket.getaddrinfo", side_effect=slow_getaddrinfo):
+        res = dns_query("slow.dns.example", "example.com", timeout=0.2)
+    elapsed = time.monotonic() - t0
+    assert res.ok is False
+    assert elapsed < 1.0
+    assert "timeout" in (res.error or "").lower()

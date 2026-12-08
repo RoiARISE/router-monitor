@@ -112,6 +112,21 @@ run_check_env() {
     fi
 }
 
+run_service_env_check() {
+    local svc="$1"
+    echo "▶ check_env.py --only-service-env ${svc}"
+    local rc=0
+    "$PYTEST_PY" "$PROJECT_DIR/check_env.py" --only-service-env "$svc" --env "$PROJECT_DIR/.env" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        ok "${svc} 環境設定チェック正常終了 (exit=0)"
+    elif [ "$rc" -eq 1 ]; then
+        warn "${svc} 環境設定チェック警告あり (exit=1、デプロイ続行可)"
+    else
+        err "${svc} 環境設定チェックが致命的エラーを検出しました (exit=$rc)。再起動を中止します。"
+        exit "$rc"
+    fi
+}
+
 echo ""
 echo -e "${C_BOLD}router-monitor デプロイを開始します (target=${TARGET}, dry_run=${DRY_RUN})${C_RESET}"
 info "作業ディレクトリ: $PROJECT_DIR"
@@ -129,6 +144,7 @@ case "$TARGET" in
             "$PROJECT_DIR/tests/test_web_app_js.py" \
             "$PROJECT_DIR/tests/test_sqlite_store.py"
         ok "dashboard 関連テスト通過"
+        run_service_env_check "dashboard"
         UNITS=(
             "router-monitor-dashboard.service"
             "router-monitor-dashboard-local.service"
@@ -148,6 +164,7 @@ case "$TARGET" in
         echo "▶ pytest (public_snapshot)"
         "$PYTEST_PY" -m pytest -q "$PROJECT_DIR/tests/test_public_snapshot.py"
         ok "public-push 関連テスト通過"
+        run_service_env_check "public-push"
         UNITS=(
             "router-monitor-public-push.service"
         )

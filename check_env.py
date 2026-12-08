@@ -74,17 +74,26 @@ _DASHBOARD_PLACEHOLDER_HOSTS = frozenset(
 )
 
 
-_PUBLIC_STATUS_PLACEHOLDER_TOKENS = frozenset(
+_PUBLIC_STATUS_PLACEHOLDER_HOSTS = frozenset(
     {
-        "replace-with-random-token",
-        "change-me",
-        "changeme",
-        "your-token",
-        "your-push-token",
-        "token",
-        "secret",
+        "status.example.com",
     }
 )
+_TIMEOUT_STOP_SEC_RE = re.compile(r"^\s*TimeoutStopSec\s*=\s*(\d+)\s*$")
+
+
+def _detect_systemd_timeout_stop_sec(base_dir: Path) -> int:
+    """systemd/router-monitor.service が存在すれば TimeoutStopSec を読み取り、無ければ既定値 600 を返す。"""
+    unit_path = base_dir / "systemd" / "router-monitor.service"
+    if unit_path.is_file():
+        try:
+            for line in unit_path.read_text(encoding="utf-8").splitlines():
+                m = _TIMEOUT_STOP_SEC_RE.match(line)
+                if m:
+                    return int(m.group(1))
+        except (OSError, ValueError):
+            pass
+    return _DEFAULT_SYSTEMD_TIMEOUT_STOP_SEC
 
 
 @dataclass
@@ -262,28 +271,23 @@ class EnvChecker:
 
         has_issue = False
         raw_basic = (values.get("DASHBOARD_BASIC_AUTH") or "").strip()
-        if raw_basic:
-            user, sep, pwd = raw_basic.partition(":")
-            if sep != ":" or not user or not pwd:
-                self.error(
-                    f"{dashboard_env} の DASHBOARD_BASIC_AUTH が不正な形式です",
-                    hint="'user:pass' 形式で設定してください",
-                )
-                has_issue = True
-            elif pwd.strip().lower() in _DASHBOARD_PLACEHOLDER_PASSWORDS:
-                self.error(
-                    f"{dashboard_env} の DASHBOARD_BASIC_AUTH がテンプレート（ダミー値）のままです",
-                    hint="openssl rand -base64 24 などで生成した強力なパスワードへ変更してください",
-                )
-                has_issue = True
-
         raw_token = (values.get("DASHBOARD_AUTH_TOKEN") or "").strip()
-        if raw_token and raw_token.lower() in _DASHBOARD_PLACEHOLDER_TOKENS:
-            self.error(
-                f"{dashboard_env} の DASHBOARD_AUTH_TOKEN がテンプレート（ダミー値）のままです",
-                hint="強力なランダムトークンへ変更してください",
-            )
-            has_issue = True
+        if raw_basic or raw_token:
+            try:
+                from dashboard import resolve_auth_config
+
+                resolve_auth_config(
+                    "127.0.0.1",
+                    basic_auth=raw_basic,
+                    auth_token=raw_token,
+                    require_auth=True,
+                )
+            except ValueError as exc:
+                self.error(
+                    f"{dashboard_env} の認証設定に問題があります: {exc}",
+                    hint="openssl rand -base64 24 などで生成した 8 文字以上のランダムな資格情報へ変更してください",
+                )
+                has_issue = True
 
         raw_hosts = (values.get("DASHBOARD_ALLOWED_HOSTS") or "").strip()
         if raw_hosts:
@@ -301,7 +305,7 @@ class EnvChecker:
             self.ok(f"{dashboard_env.name} の認証・ホスト設定を確認しました")
 
     def check_public_status_env(self, env_path: str) -> None:
-        """同一ディレクトリに .public-status.env が存在する場合、パーミッションとトークンを検査する。"""
+        """同一ディレクトリに .public-status.env が存在する場合、実行本体と同一ロジックで検査する。"""
         pub_env = Path(env_path).parent / ".public-status.env"
         if not pub_env.is_file():
             return
@@ -325,17 +329,32 @@ class EnvChecker:
             self.warn(f"{pub_env} を読み込めませんでした: {exc}")
             return
 
-        raw_token = (values.get("PUBLIC_STATUS_PUSH_TOKEN") or "").strip()
-        if raw_token:
-            if raw_token.lower() in _PUBLIC_STATUS_PLACEHOLDER_TOKENS or len(raw_token) < 8:
-                self.error(
-                    f"{pub_env} の PUBLIC_STATUS_PUSH_TOKEN がテンプレート値または短すぎます",
-                    hint="openssl rand -hex 32 などで生成した 8 文字以上のランダムトークンへ変更してください",
+        env_map = {k: (v or "") for k, v in values.items()}
+        try:
+            from urllib.parse import urlparse
+
+            from publish_public_status import load_push_settings
+
+            push_url, _token, _interval = load_push_settings(
+                env_map,
+                require_push_credentials=True,
+            )
+            parsed_host = (urlparse(push_url).hostname or "").lower()
+            if parsed_host in _PUBLIC_STATUS_PLACEHOLDER_HOSTS:
+                self.warn(
+                    f"{pub_env} の PUBLIC_STATUS_PUSH_URL がテンプレート値 ({parsed_host}) のままです",
+                    hint="実際の Cloudflare Worker URL へ書き換えてください",
                 )
                 has_issue = True
+        except ValueError as exc:
+            self.error(
+                f"{pub_env} の公開ステータス送信設定に問題があります: {exc}",
+                hint="PUBLIC_STATUS_PUSH_URL / PUBLIC_STATUS_PUSH_TOKEN / PUBLIC_STATUS_PUSH_INTERVAL_SECONDS を確認してください",
+            )
+            has_issue = True
 
         if not has_issue:
-            self.ok(f"{pub_env.name} のパーミッション・トークン設定を確認しました")
+            self.ok(f"{pub_env.name} のパーミッション・送信設定を確認しました")
 
     def check_external_commands(self, *, arp_enabled: bool = False) -> None:
         """監視で使用する外部コマンド（ping / arping / nmcli / bluetoothctl）の有無と実行可否を確認する。"""
@@ -443,7 +462,8 @@ class EnvChecker:
         self.check_external_commands(arp_enabled=bool(cfg is not None and cfg.arp.enabled))
 
         if cfg is not None:
-            self.check_power_cycle_timeout_margin(cfg)
+            timeout_stop = _detect_systemd_timeout_stop_sec(Path(config_path).resolve().parent)
+            self.check_power_cycle_timeout_margin(cfg, timeout_stop_sec=timeout_stop)
 
         self.check_dashboard_env(env_path)
         self.check_public_status_env(env_path)
@@ -452,6 +472,14 @@ class EnvChecker:
         if check_ha and cfg is not None and not ha_token_error:
             self.check_ha_connectivity(cfg, timeout=5)
 
+        return self.exit_code()
+
+    def run_service_env_only(self, env_path: str, service: str) -> int:
+        """特定サービス（dashboard / public-push）の環境ファイルのみを検証する。"""
+        if service == "dashboard":
+            self.check_dashboard_env(env_path)
+        elif service == "public-push":
+            self.check_public_status_env(env_path)
         return self.exit_code()
 
     def format_results(self, quiet: bool = False, use_color: Optional[bool] = None) -> str:
@@ -477,6 +505,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_config_args(parser)
     parser.add_argument("--check-ha", action="store_true", help="Home Assistant への実際の HTTP 疎通も確認する")
     parser.add_argument("--quiet", action="store_true", help="OK 項目を非表示にしてエラー・警告のみ表示する")
+    parser.add_argument(
+        "--only-service-env",
+        choices=("dashboard", "public-push"),
+        default=None,
+        help="対象サービス（dashboard / public-push）の環境ファイルのみ検証する",
+    )
     return parser
 
 
@@ -485,7 +519,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     checker = EnvChecker()
-    checker.run(args.config, args.env, check_ha=args.check_ha)
+    if args.only_service_env:
+        checker.run_service_env_only(args.env, args.only_service_env)
+    else:
+        checker.run(args.config, args.env, check_ha=args.check_ha)
     return checker.print_results(quiet=args.quiet)
 
 

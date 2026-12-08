@@ -703,33 +703,48 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
             client_ip = str(self.client_address[0]) if self.client_address else "unknown"
             auth_required = srv.basic_auth is not None or srv.auth_token is not None
-            if auth_required and srv.is_auth_rate_limited(client_ip):
-                self.close_connection = True
-                logger.warning("Auth rate limit exceeded from %s on %s", client_ip, self.path)
-                self._send_json(
-                    {"error": "too many authentication failures"},
-                    status=429,
-                    extra_headers={
-                        "Retry-After": str(int(AUTH_FAILURE_WINDOW_SECONDS)),
-                        "Connection": "close",
-                    },
-                    enable_compression=False,
-                )
-                return
-
+            auth_header = self.headers.get("Authorization")
+            # 先に定数時間認証を評価し、正規資格情報を持つユーザーはリバースプロキシ経由の共有 IP でも
+            # 第三者の誤認証による 429 で締め出されないようにする（かつ認証成功で失敗履歴をリセットしない）。
             if not verify_authorization(
-                self.headers.get("Authorization"),
+                auth_header,
                 basic_auth=srv.basic_auth,
                 auth_token=srv.auth_token,
             ):
                 self.close_connection = True
-                if auth_required:
-                    srv.record_auth_failure(client_ip)
                 www_auth = (
                     'Basic realm="Router Monitor"'
                     if srv.basic_auth is not None
                     else 'Bearer realm="Router Monitor"'
                 )
+                # Authorization ヘッダ未指定（初回ブラウザチャレンジ）は失敗加算せず常に 401 を返す
+                has_presented_cred = bool(auth_header and auth_header.strip())
+                if auth_required and has_presented_cred:
+                    if srv.is_auth_rate_limited(client_ip):
+                        logger.warning("Auth rate limit exceeded from %s on %s", client_ip, self.path)
+                        self._send_json(
+                            {"error": "too many authentication failures"},
+                            status=429,
+                            extra_headers={
+                                "Retry-After": str(int(AUTH_FAILURE_WINDOW_SECONDS)),
+                                "Connection": "close",
+                            },
+                            enable_compression=False,
+                        )
+                        return
+                    srv.record_auth_failure(client_ip)
+                    if srv.is_auth_rate_limited(client_ip):
+                        logger.warning("Auth rate limit reached from %s on %s", client_ip, self.path)
+                        self._send_json(
+                            {"error": "too many authentication failures"},
+                            status=429,
+                            extra_headers={
+                                "Retry-After": str(int(AUTH_FAILURE_WINDOW_SECONDS)),
+                                "Connection": "close",
+                            },
+                            enable_compression=False,
+                        )
+                        return
                 logger.warning("Unauthorized access attempt from %s to %s", client_ip, self.path)
                 self._send_json(
                     {"error": "unauthorized"},
@@ -741,8 +756,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     enable_compression=False,
                 )
                 return
-            if auth_required:
-                srv.clear_auth_failures(client_ip)
 
             self._dispatch_get(srv)
         except ServiceValidationError as exc:

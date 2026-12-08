@@ -1416,14 +1416,71 @@ def test_dashboard_auth_min_length_bearer_header_close_and_rate_limit(tmp_path, 
         finally:
             conn.close()
 
-        # 認証失敗上限超過で 429
-        for _ in range(dashboard.AUTH_FAILURE_MAX_ATTEMPTS):
+        # 誤資格情報を上限まで送信すると誤資格情報に対して 429 になる一方、
+        # 正規資格情報は常に 200 で通過し、失敗カウントもリセットされず、ヘッダなしは 401 を返すこと
+        for _ in range(dashboard.AUTH_FAILURE_MAX_ATTEMPTS - 1):
             server.record_auth_failure("127.0.0.1")
-        status429, headers429, _ = _http_get(port, "/api/summary")
+        # 正規認証は通過し、かつ失敗履歴を消去しない
+        status_ok, _, _ = _http_get(
+            port,
+            "/api/summary",
+            headers={"Authorization": "Bearer bearer-only-strong-token"},
+        )
+        assert status_ok == 200
+        # 20 回目の誤認証で 429
+        status429, headers429, _ = _http_get(
+            port,
+            "/api/summary",
+            headers={"Authorization": "Bearer wrong-token-value"},
+        )
         assert status429 == 429
         assert headers429.get("Retry-After") is not None
+        # 429 状態でも正規ユーザーは締め出されない
+        status_ok2, _, _ = _http_get(
+            port,
+            "/api/summary",
+            headers={"Authorization": "Bearer bearer-only-strong-token"},
+        )
+        assert status_ok2 == 200
+        # 初回ブラウザアクセス（ヘッダなし）は 401 + WWW-Authenticate
+        status_no_hdr, headers_no_hdr, _ = _http_get(port, "/api/summary")
+        assert status_no_hdr == 401
+        assert headers_no_hdr.get("WWW-Authenticate") == 'Bearer realm="Router Monitor"'
     finally:
         _stop_server(server, thread)
+
+
+def test_quality_overview_and_1h_timeseries_aggregate_multi_targets(tmp_path):
+    """複数ターゲット時、片方正常なら latest['icmp_v4']['ok'] が真となり、
+    1h グラフが同一時刻の重複点を出さず max_points 以内に収まること。"""
+    from datetime import datetime, timezone
+
+    from router_monitor.storage.sqlite_store import SqliteStore
+
+    cfg = make_config(tmp_path)
+    db_path = tmp_path / "monitor.db"
+    cfg.storage.enabled = True
+    cfg.storage.sqlite_path = str(db_path)
+
+    now_dt = datetime(2026, 6, 10, 12, 0, 0, tzinfo=timezone.utc)
+    now_ts = now_dt.timestamp()
+    with SqliteStore(db_path) as st:
+        rows = []
+        for i in range(180):
+            t = now_ts - (180 - i) * 15
+            rows.append({"ts": t, "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": True, "latency_ms": 4.0, "loss_pct": 0.0})
+            rows.append({"ts": t, "probe_type": "icmp_v4", "target": "8.8.8.8", "ok": False, "latency_ms": None, "loss_pct": 100.0})
+        st.insert_probe_samples(rows)
+
+    svc = dashboard.DashboardService(cfg)
+    ov = svc.get_quality_overview(now=now_dt).data
+    assert ov["latest"]["icmp_v4"]["ok"] == 1
+    assert ov["latest"]["icmp_v4"]["latency_ms"] == 4.0
+
+    ts_1h = svc.get_quality_timeseries("icmp_v4", "1h", now=now_dt).data
+    assert len(ts_1h["points"]) <= dashboard.DashboardService._downsample_points.__defaults__[0]
+    ts_vals = [int(p["ts"]) for p in ts_1h["points"]]
+    assert len(ts_vals) == len(set(ts_vals))
 
 
 def test_quality_timeseries_aggregates_multi_target_and_fills_missing_rollup_span(tmp_path):
