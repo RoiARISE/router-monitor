@@ -489,6 +489,41 @@ def get_daily_quality_stats(
             for ptype, ok, lat, loss, jit in sample_rows:
                 grouped[ptype].append((ok, lat, loss, jit))
 
+            rollup_fallback: Dict[str, Dict[str, Any]] = {}
+            if not sample_rows:
+                # 生データ保持期間 (raw_retention_days) を超えた過去日は daily_rollups からフォールバック集計
+                day_str = d.isoformat()
+                for ptype in ("icmp_v4", "icmp_v6", "dns_router", "dns_ext", "http"):
+                    r_rows = store.query_daily_rollups_aggregated(ptype, day_str)
+                    day_row = next((r for r in r_rows if r.get("day") == day_str), None)
+                    if day_row and int(day_row.get("samples") or 0) > 0:
+                        samples_n = int(day_row["samples"])
+                        ok_n = int(day_row.get("ok_count") or 0)
+                        if ptype in ("icmp_v4", "icmp_v6"):
+                            rollup_fallback[ptype] = {
+                                "samples": samples_n,
+                                "ok_count": ok_n,
+                                "avg_rtt_ms": round(float(day_row["avg_latency_ms"]), 2)
+                                if day_row.get("avg_latency_ms") is not None
+                                else None,
+                                "p95_rtt_ms": None,
+                                "avg_loss_pct": round(float(day_row["avg_loss_pct"]), 2)
+                                if day_row.get("avg_loss_pct") is not None
+                                else None,
+                                "avg_jitter_ms": round(float(day_row["avg_jitter_ms"]), 2)
+                                if day_row.get("avg_jitter_ms") is not None
+                                else None,
+                            }
+                        else:
+                            rollup_fallback[ptype] = {
+                                "samples": samples_n,
+                                "ok_count": ok_n,
+                                "success_rate": round((ok_n / samples_n) * 100.0, 2),
+                                "avg_ms": round(float(day_row["avg_latency_ms"]), 2)
+                                if day_row.get("avg_latency_ms") is not None
+                                else None,
+                            }
+
             inc_row = conn.execute(
                 "SELECT COUNT(*) FROM incidents WHERE started_at >= ? AND started_at < ?",
                 (start_ts, end_ts),
@@ -516,11 +551,11 @@ def get_daily_quality_stats(
     except Exception:
         return {}
 
-    icmp_v4 = _agg_icmp_rows(grouped["icmp_v4"])
-    icmp_v6 = _agg_icmp_rows(grouped["icmp_v6"])
-    dns_router = _agg_service_rows(grouped["dns_router"])
-    dns_ext = _agg_service_rows(grouped["dns_ext"])
-    http_stats = _agg_service_rows(grouped["http"])
+    icmp_v4 = rollup_fallback.get("icmp_v4") or _agg_icmp_rows(grouped["icmp_v4"])
+    icmp_v6 = rollup_fallback.get("icmp_v6") or _agg_icmp_rows(grouped["icmp_v6"])
+    dns_router = rollup_fallback.get("dns_router") or _agg_service_rows(grouped["dns_router"])
+    dns_ext = rollup_fallback.get("dns_ext") or _agg_service_rows(grouped["dns_ext"])
+    http_stats = rollup_fallback.get("http") or _agg_service_rows(grouped["http"])
 
     has_data = (
         any(sec["samples"] > 0 for sec in (icmp_v4, icmp_v6, dns_router, dns_ext, http_stats))

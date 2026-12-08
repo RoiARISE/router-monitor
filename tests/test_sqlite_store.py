@@ -379,3 +379,48 @@ def test_purge_old_samples_bounds_rollup_window_and_validates_args(tmp_path):
             store.query_probe_samples_bucketed("icmp_v4", 0.0, 100.0, max_points=0)
     finally:
         store.close()
+
+
+def test_record_wan_ip_ignores_ipv6_same_64_rotation_and_records_prefix_change(tmp_path):
+    store = SqliteStore(tmp_path / "wan.db")
+    try:
+        assert store.record_wan_ip(6, "2400:4051:2f60:cc00:7731:d2cd:729f:d18c", ts=1000.0) is True
+        # Same /64 interface ID change must not insert a new row, but updates current ip_address in place
+        assert store.record_wan_ip(6, "2400:4051:2f60:cc00:5061:59e2:2e45:6efc", ts=2000.0) is False
+        assert len(store.get_wan_ip_history()) == 1
+        latest_after_rot = store.get_latest_wan_ips()[6]
+        assert latest_after_rot["ip_address"] == "2400:4051:2f60:cc00:5061:59e2:2e45:6efc"
+        assert latest_after_rot["detected_at"] == 1000.0
+
+        # Different /64 prefix must record a new row with previous_ip equal to latest observed address
+        assert store.record_wan_ip(6, "2400:4051:2f60:cc01::abcd", ts=3000.0) is True
+        hist = store.get_wan_ip_history()
+        assert len(hist) == 2
+        assert hist[0]["ip_address"] == "2400:4051:2f60:cc01::abcd"
+        assert hist[0]["previous_ip"] == "2400:4051:2f60:cc00:5061:59e2:2e45:6efc"
+    finally:
+        store.close()
+
+
+def test_get_daily_quality_stats_falls_back_to_daily_rollups_after_purge(tmp_path):
+    """Gemini P3-1: raw_retention_days 超過で生データが削除された過去日でも daily_rollups から品質統計を返すこと。"""
+    from datetime import datetime, timezone
+
+    from router_monitor.stats import get_daily_quality_stats
+
+    db_path = tmp_path / "rollup_fallback.db"
+    old_dt = datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
+    now_ts = old_dt.timestamp() + 60 * 86400
+    with SqliteStore(db_path) as st:
+        st.insert_probe_samples([
+            {"ts": old_dt.timestamp(), "probe_type": "icmp_v4", "target": "1.1.1.1", "ok": True, "latency_ms": 12.5, "loss_pct": 0.0, "jitter_ms": 1.2},
+            {"ts": old_dt.timestamp() + 30, "probe_type": "dns_ext", "target": "1.1.1.1", "ok": True, "latency_ms": 18.0},
+        ])
+        assert st.purge_old_samples(retention_days=30, now_ts=now_ts, vacuum=False) == 2
+
+    qstats = get_daily_quality_stats(db_path, old_dt)
+    assert qstats["has_data"] is True
+    assert qstats["icmp_v4"]["samples"] == 1
+    assert qstats["icmp_v4"]["avg_rtt_ms"] == 12.5
+    assert qstats["dns_ext"]["samples"] == 1
+    assert qstats["dns_ext"]["avg_ms"] == 18.0

@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 from urllib.parse import quote
 
+from router_monitor.netutil import wan_ip_change_key
+
 _log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
@@ -388,15 +390,24 @@ class SqliteStore:
         t = time.time() if ts is None else float(ts)
         def run() -> bool:
             row = self._conn.execute(
-                "SELECT ip_address FROM wan_ip_history WHERE ip_version=? "
+                "SELECT id, ip_address FROM wan_ip_history WHERE ip_version=? "
                 "ORDER BY id DESC LIMIT 1", (ip_version,)).fetchone()
-            if row is not None and row[0] == ip_address:
+            if row is not None and (
+                wan_ip_change_key(row[1], ip_version)
+                == wan_ip_change_key(ip_address, ip_version)
+            ):
+                if row[1] != ip_address:
+                    # 同一 /64 内の RFC 4941 ローテーション等: 変更履歴(detected_at/previous_ip)は変えず現在アドレスのみ更新
+                    self._conn.execute(
+                        "UPDATE wan_ip_history SET ip_address=? WHERE id=?",
+                        (ip_address, row[0]),
+                    )
                 return False
             self._conn.execute(
                 "INSERT INTO wan_ip_history(detected_at, detected_at_iso, ip_version, "
                 "ip_address, previous_ip, source) VALUES (?,?,?,?,?,?)",
                 (t, iso_from_ts(t), ip_version, ip_address,
-                 row[0] if row is not None else None, source))
+                 row[1] if row is not None else None, source))
             return True
         return self._transaction(run)
 
@@ -555,17 +566,50 @@ class SqliteStore:
             "ORDER BY probe_type, target")
 
     def query_latest_by_probe(self, probe_types: Iterable[str]) -> Dict[str, Dict[str, Any]]:
-        """Most recent sample per probe_type using the (probe_type, ts) index."""
+        """Most recent sample per probe_type, aggregating redundant multi-target probes in the latest cycle."""
+        redundant_probes = frozenset({"icmp_v4", "icmp_v6", "dns_ext", "http"})
         out: Dict[str, Dict[str, Any]] = {}
         with self._lock:
             for ptype in probe_types:
-                row = self._conn.execute(
+                latest_row = self._conn.execute(
                     "SELECT * FROM probe_samples WHERE probe_type=? "
                     "ORDER BY ts DESC, id DESC LIMIT 1",
                     (ptype,),
                 ).fetchone()
-                if row is not None:
-                    out[ptype] = dict(row)
+                if latest_row is None:
+                    continue
+                if ptype not in redundant_probes:
+                    out[ptype] = dict(latest_row)
+                    continue
+                latest_ts = float(latest_row["ts"])
+                window_rows = self._conn.execute(
+                    "SELECT * FROM probe_samples WHERE probe_type=? AND ts>=? "
+                    "ORDER BY ts DESC, id DESC LIMIT 32",
+                    (ptype, latest_ts - 5.0),
+                ).fetchall()
+                per_target: Dict[str, Dict[str, Any]] = {}
+                for r in window_rows:
+                    tgt = str(r["target"])
+                    if tgt not in per_target:
+                        per_target[tgt] = dict(r)
+                if len(per_target) <= 1:
+                    out[ptype] = dict(latest_row)
+                    continue
+                group = list(per_target.values())
+                ok_rows = [r for r in group if r.get("ok")]
+                if ok_rows:
+                    base = dict(ok_rows[0])
+                    lats = [float(r["latency_ms"]) for r in ok_rows if r.get("latency_ms") is not None]
+                    losses = [float(r["loss_pct"]) for r in ok_rows if r.get("loss_pct") is not None]
+                    jits = [float(r["jitter_ms"]) for r in ok_rows if r.get("jitter_ms") is not None]
+                    base["ok"] = 1
+                    base["latency_ms"] = round(sum(lats) / len(lats), 3) if lats else None
+                    base["loss_pct"] = round(sum(losses) / len(losses), 2) if losses else None
+                    base["jitter_ms"] = round(sum(jits) / len(jits), 3) if jits else None
+                    base["error"] = None
+                    out[ptype] = base
+                else:
+                    out[ptype] = dict(latest_row)
         return out
 
     def query_status_bar_slots(
@@ -626,31 +670,47 @@ class SqliteStore:
             max_ts = float(r_max[0]) if r_max is not None else min_ts
             span = max_ts - min_ts
             bucket_sec = span / float(max_points) if max_points > 0 else 0.0
+            redundant_ok_agg = (
+                "MAX(CASE WHEN ok != 0 THEN 1 ELSE 0 END)"
+                if probe_type in ("icmp_v4", "icmp_v6", "dns_ext", "http")
+                else "MIN(CASE WHEN ok != 0 THEN 1 ELSE 0 END)"
+            )
             if bucket_sec <= 30.0:
-                rows = self._conn.execute(
-                    "SELECT ts, ts_iso, latency_ms, loss_pct, jitter_ms, ok "
-                    "FROM probe_samples WHERE probe_type=? AND ts>=? AND ts<=? "
-                    "ORDER BY ts, id",
-                    (probe_type, start_ts, end_ts),
-                ).fetchall()
-                return [
-                    {
-                        "ts": r[0],
-                        "ts_iso": r[1],
-                        "latency_ms": r[2],
-                        "loss_pct": r[3],
-                        "jitter_ms": r[4],
-                        "ok": bool(r[5]),
-                    }
-                    for r in rows
-                ]
+                # 同一サイクル時刻の複数ターゲットを 1 点へ集約してノコギリ波・点数超過を防ぐ
+                distinct_cycles = int(
+                    self._conn.execute(
+                        "SELECT COUNT(DISTINCT CAST(ts AS INTEGER)) "
+                        "FROM probe_samples WHERE probe_type=? AND ts>=? AND ts<=?",
+                        (probe_type, start_ts, end_ts),
+                    ).fetchone()[0]
+                )
+                if distinct_cycles <= max_points:
+                    rows = self._conn.execute(
+                        f"SELECT AVG(ts), AVG(CASE WHEN ok != 0 THEN latency_ms END), "
+                        f"AVG(loss_pct), AVG(jitter_ms), {redundant_ok_agg}, COUNT(*), MIN(ts_iso) "
+                        f"FROM probe_samples WHERE probe_type=? AND ts>=? AND ts<=? "
+                        f"GROUP BY CAST(ts AS INTEGER) ORDER BY 1",
+                        (probe_type, start_ts, end_ts),
+                    ).fetchall()
+                    return [
+                        {
+                            "ts": float(avg_ts),
+                            "ts_iso": first_iso if cnt == 1 and first_iso else iso_from_ts(float(avg_ts)),
+                            "latency_ms": round(float(avg_lat), 3) if avg_lat is not None else None,
+                            "loss_pct": round(float(avg_loss), 2) if avg_loss is not None else None,
+                            "jitter_ms": round(float(avg_jit), 3) if avg_jit is not None else None,
+                            "ok": bool(ok_val),
+                        }
+                        for avg_ts, avg_lat, avg_loss, avg_jit, ok_val, cnt, first_iso in rows
+                    ]
+                bucket_sec = max(1.0, span / float(max_points))
 
             rows = self._conn.execute(
-                "SELECT AVG(ts), AVG(latency_ms), AVG(loss_pct), AVG(jitter_ms), "
-                "MIN(CASE WHEN ok != 0 THEN 1 ELSE 0 END) "
-                "FROM probe_samples WHERE probe_type=? AND ts>=? AND ts<=? "
-                "GROUP BY MIN(?, CAST((ts - ?) / ? AS INTEGER)) "
-                "ORDER BY 1",
+                f"SELECT AVG(ts), AVG(CASE WHEN ok != 0 THEN latency_ms END), "
+                f"AVG(loss_pct), AVG(jitter_ms), {redundant_ok_agg} "
+                f"FROM probe_samples WHERE probe_type=? AND ts>=? AND ts<=? "
+                f"GROUP BY MIN(?, CAST((ts - ?) / ? AS INTEGER)) "
+                f"ORDER BY 1",
                 (probe_type, start_ts, end_ts, max_points - 1, min_ts, bucket_sec),
             ).fetchall()
             out: List[Dict[str, Any]] = []

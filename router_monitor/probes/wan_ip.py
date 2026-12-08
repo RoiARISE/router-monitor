@@ -10,6 +10,10 @@ from urllib.parse import urlparse
 
 import requests
 
+from router_monitor.netutil import wan_ip_change_key
+
+__all__ = ["wan_ip_change_key", "parse_wan_ip_response", "fetch_wan_ip", "check_wan_ips"]
+
 _MAX_BODY_BYTES = 4096
 
 
