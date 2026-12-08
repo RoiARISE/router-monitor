@@ -52,6 +52,8 @@ DEFAULT_REBOOTS_LIMIT = 200
 MAX_REBOOTS_LIMIT = 1000
 MAX_FILTER_LEN = 200
 DEFAULT_CACHE_SIZE = 128
+DEFAULT_CACHE_MAX_BYTES = 16 * 1024 * 1024
+CACHE_ENTRY_OVERHEAD_BYTES = 256
 VALID_EVENT_MODES = frozenset({"important", "notable", "all"})
 QUALITY_PROBE_TYPES = (
     "icmp_router",
@@ -93,11 +95,26 @@ class ServiceResponse:
 
 
 class BoundedLRUCache:
-    """スレッドセーフな上限サイズ付き LRU キャッシュ。"""
+    """スレッドセーフな上限サイズ付き LRU キャッシュ。
 
-    def __init__(self, max_size: int = DEFAULT_CACHE_SIZE) -> None:
-        self._max_size = max(1, max_size)
+    ``max_size=0`` または ``max_bytes=0`` でキャッシュを無効化できる。
+    エントリ数と概算バイト数の両方で上限を設け、巨大なイベント応答や
+    品質時系列が単一エントリでメモリを占有し続けるのを防ぐ。
+    """
+
+    def __init__(
+        self,
+        max_size: int = DEFAULT_CACHE_SIZE,
+        max_bytes: Optional[int] = DEFAULT_CACHE_MAX_BYTES,
+    ) -> None:
+        if max_size <= 0 or (max_bytes is not None and max_bytes <= 0):
+            self._max_size = 0
+        else:
+            self._max_size = max_size
+        self._max_bytes = max_bytes
         self._data: OrderedDict[Any, Any] = OrderedDict()
+        self._sizes: Dict[Any, int] = {}
+        self._total_bytes = 0
         self._lock = threading.Lock()
 
     def get(self, key: Any) -> Tuple[bool, Any]:
@@ -107,16 +124,33 @@ class BoundedLRUCache:
             self._data.move_to_end(key)
             return True, self._data[key]
 
-    def set(self, key: Any, value: Any) -> None:
+    def set(self, key: Any, value: Any, size: int = 0) -> None:
+        if self._max_size == 0:
+            return
+        entry_size = max(0, int(size))
         with self._lock:
+            if key in self._data:
+                self._total_bytes -= self._sizes.get(key, 0)
             self._data[key] = value
+            self._sizes[key] = entry_size
+            self._total_bytes += entry_size
             self._data.move_to_end(key)
-            while len(self._data) > self._max_size:
-                self._data.popitem(last=False)
+            while len(self._data) > self._max_size or (
+                self._max_bytes is not None and self._total_bytes > self._max_bytes
+            ):
+                oldest_key, _ = self._data.popitem(last=False)
+                self._total_bytes -= self._sizes.pop(oldest_key, 0)
 
     def clear(self) -> None:
         with self._lock:
             self._data.clear()
+            self._sizes.clear()
+            self._total_bytes = 0
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
 
     def __len__(self) -> int:
         with self._lock:
@@ -290,13 +324,18 @@ class DashboardService:
         config: Config,
         *,
         cache_size: int = DEFAULT_CACHE_SIZE,
+        cache_max_bytes: Optional[int] = DEFAULT_CACHE_MAX_BYTES,
+        cache_data: bool = True,
         max_events_scan: Optional[int] = None,
         max_events_limit: int = MAX_EVENTS_LIMIT,
         max_reboots_limit: int = MAX_REBOOTS_LIMIT,
         default_reboots_limit: int = DEFAULT_REBOOTS_LIMIT,
     ) -> None:
         self.config = config
-        self.cache = BoundedLRUCache(max_size=cache_size)
+        self.cache = BoundedLRUCache(max_size=cache_size, max_bytes=cache_max_bytes)
+        # HTTP 応答では payload_bytes / etag だけ使うため、ダッシュボードでは
+        # Python の dict ツリーをキャッシュに残さない (cache_data=False)。
+        self.cache_data = cache_data
         self._max_events_scan_override = max_events_scan
         self.max_events_limit = max_events_limit
         self.max_reboots_limit = max_reboots_limit
@@ -310,6 +349,13 @@ class DashboardService:
 
     def clear_cache(self) -> None:
         self.cache.clear()
+
+    @staticmethod
+    def _cache_entry_size(payload_bytes: bytes) -> int:
+        return len(payload_bytes) + CACHE_ENTRY_OVERHEAD_BYTES
+
+    def _response_data_for_cache(self, data: Any) -> Any:
+        return data if self.cache_data else None
 
     def get_meta(self, *, now: Optional[datetime] = None) -> ServiceResponse:
         meta = build_meta_payload(
@@ -346,33 +392,37 @@ class DashboardService:
         events_fp = file_fingerprint(self.config.logging.events_path)
         reboots_fp = file_fingerprint(self.config.logging.reboots_path)
 
-        ping_key = ("summary_ping", date_str, events_fp)
-        hit, ping = self.cache.get(ping_key)
-        if not hit:
+        ping_key = ("summary_ping", date_str)
+        hit, cached_ping = self.cache.get(ping_key)
+        if hit and cached_ping[0] == events_fp:
+            ping = cached_ping[1]
+        else:
             ping = get_daily_ping_stats(
                 self.config.logging.events_path,
                 target_dt,
                 state_events_path=self.config.logging.state_events_path,
             )
-            self.cache.set(ping_key, ping)
+            self.cache.set(ping_key, (events_fp, ping), size=1024)
 
-        reboot_key = ("summary_reboot", date_str, reboots_fp)
-        hit, reboot = self.cache.get(reboot_key)
-        if not hit:
+        reboot_key = ("summary_reboot", date_str)
+        hit, cached_reboot = self.cache.get(reboot_key)
+        if hit and cached_reboot[0] == reboots_fp:
+            reboot = cached_reboot[1]
+        else:
             reboot = get_reboot_stats(self.config.logging.reboots_path, target_dt)
-            self.cache.set(reboot_key, reboot)
+            self.cache.set(reboot_key, (reboots_fp, reboot), size=1024)
 
-        monitor_key = ("summary_monitor", events_fp, self.config.interval_seconds)
+        monitor_key = ("summary_monitor", self.config.interval_seconds)
         hit, cached_monitor = self.cache.get(monitor_key)
-        if not hit:
+        if hit and cached_monitor[0] == events_fp:
+            monitor = _recompute_monitor_liveness(cached_monitor[1], self.config.interval_seconds, ref_now)
+        else:
             monitor = get_latest_ping_status(
                 self.config.logging.events_path,
                 interval_seconds=self.config.interval_seconds,
                 now=ref_now,
             )
-            self.cache.set(monitor_key, monitor)
-        else:
-            monitor = _recompute_monitor_liveness(cached_monitor, self.config.interval_seconds, ref_now)
+            self.cache.set(monitor_key, (events_fp, monitor), size=1024)
 
         total_cycles = int(ping.get("total_cycles", 0))
         router_false = int(ping.get("router_false", 0))
@@ -455,10 +505,10 @@ class DashboardService:
             if mode == "important"
             else ()
         )
-        cache_key = ("events", mode, limit, max_scan, ev_filter, q_arg.lower(), events_fp, state_fp)
+        cache_key = ("events", mode, limit, max_scan, ev_filter, q_arg.lower())
         hit, cached = self.cache.get(cache_key)
-        if hit:
-            events, payload_bytes, etag, truncated = cached
+        if hit and cached[0] == events_fp and cached[1] == state_fp:
+            events, payload_bytes, etag, truncated = cached[2], cached[3], cached[4], cached[5]
         else:
             extra_pred = _build_event_filter_predicate(ev_filter, q_arg)
             if mode == "important":
@@ -489,7 +539,18 @@ class DashboardService:
                 )
             payload_bytes = json.dumps(events, ensure_ascii=False, default=str).encode("utf-8")
             etag = compute_etag(payload_bytes + (b"|1" if truncated else b"|0"))
-            self.cache.set(cache_key, (events, payload_bytes, etag, truncated))
+            self.cache.set(
+                cache_key,
+                (
+                    events_fp,
+                    state_fp,
+                    self._response_data_for_cache(events),
+                    payload_bytes,
+                    etag,
+                    truncated,
+                ),
+                size=self._cache_entry_size(payload_bytes),
+            )
 
         extra_headers = {
             "X-Events-Truncated": "true" if truncated else "false",
@@ -510,15 +571,19 @@ class DashboardService:
         limit = _parse_positive_limit(effective_raw, self.max_reboots_limit)
 
         reboots_fp = file_fingerprint(self.config.logging.reboots_path)
-        cache_key = ("reboots", limit, reboots_fp)
+        cache_key = ("reboots", limit)
         hit, cached = self.cache.get(cache_key)
-        if hit:
-            reboots, payload_bytes, etag = cached
+        if hit and cached[0] == reboots_fp:
+            reboots, payload_bytes, etag = cached[1], cached[2], cached[3]
         else:
             reboots, _ = load_jsonl_reverse_with_meta(self.config.logging.reboots_path, limit=limit)
             payload_bytes = json.dumps(reboots, ensure_ascii=False, default=str).encode("utf-8")
             etag = compute_etag(payload_bytes)
-            self.cache.set(cache_key, (reboots, payload_bytes, etag))
+            self.cache.set(
+                cache_key,
+                (reboots_fp, self._response_data_for_cache(reboots), payload_bytes, etag),
+                size=self._cache_entry_size(payload_bytes),
+            )
 
         return ServiceResponse(data=reboots, payload_bytes=payload_bytes, etag=etag)
 
@@ -607,11 +672,16 @@ class DashboardService:
         start_ts = slot_end - 48 * slot_sec
 
         db_p, db_fp = self._sqlite_path_and_fp()
-        cache_key = ("quality_overview", db_fp, slot_end, self.config.storage.enabled)
+        storage_enabled = bool(self.config.storage.enabled)
+        cache_key = ("quality_overview",)
         hit, cached = self.cache.get(cache_key)
-        if hit:
-            cached_data, payload_bytes, etag = cached
-            return ServiceResponse(data=cached_data, payload_bytes=payload_bytes, etag=etag)
+        if (
+            hit
+            and cached[0] == db_fp
+            and cached[1] == slot_end
+            and cached[2] == storage_enabled
+        ):
+            return ServiceResponse(data=cached[3], payload_bytes=cached[4], etag=cached[5])
 
         latest: Dict[str, Optional[Dict[str, Any]]] = {p: None for p in QUALITY_PROBE_TYPES}
         wan_ip: Dict[str, Optional[Dict[str, Any]]] = {"v4": None, "v6": None}
@@ -672,7 +742,18 @@ class DashboardService:
         payload_bytes = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
         etag = compute_etag(payload_bytes)
         if not (db_p is not None and db_p.exists() and not available):
-            self.cache.set(cache_key, (data, payload_bytes, etag))
+            self.cache.set(
+                cache_key,
+                (
+                    db_fp,
+                    slot_end,
+                    storage_enabled,
+                    self._response_data_for_cache(data),
+                    payload_bytes,
+                    etag,
+                ),
+                size=self._cache_entry_size(payload_bytes),
+            )
         return ServiceResponse(data=data, payload_bytes=payload_bytes, etag=etag)
 
     def get_quality_timeseries(
@@ -691,14 +772,13 @@ class DashboardService:
         now_ts = ref_now.timestamp()
         window_sec = QUALITY_RANGE_SECONDS[range_str]
         since_ts = now_ts - window_sec
-        time_bucket = int(now_ts // 60) if now is None else now_ts
+        time_bucket = int(now_ts // 60)
 
         db_p, db_fp = self._sqlite_path_and_fp()
-        cache_key = ("quality_ts", probe, range_str, db_fp, time_bucket)
+        cache_key = ("quality_ts", probe, range_str)
         hit, cached = self.cache.get(cache_key)
-        if hit:
-            cached_data, payload_bytes, etag = cached
-            return ServiceResponse(data=cached_data, payload_bytes=payload_bytes, etag=etag)
+        if hit and cached[0] == db_fp and cached[1] == time_bucket:
+            return ServiceResponse(data=cached[2], payload_bytes=cached[3], etag=cached[4])
 
         points: List[Dict[str, Any]] = []
         reboots: List[Dict[str, Any]] = []
@@ -793,7 +873,17 @@ class DashboardService:
         payload_bytes = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
         etag = compute_etag(payload_bytes)
         if not (db_p is not None and db_p.exists() and not store_opened):
-            self.cache.set(cache_key, (data, payload_bytes, etag))
+            self.cache.set(
+                cache_key,
+                (
+                    db_fp,
+                    time_bucket,
+                    self._response_data_for_cache(data),
+                    payload_bytes,
+                    etag,
+                ),
+                size=self._cache_entry_size(payload_bytes),
+            )
         return ServiceResponse(data=data, payload_bytes=payload_bytes, etag=etag)
 
     def get_incidents(
@@ -804,11 +894,10 @@ class DashboardService:
         limit = _parse_positive_limit(effective, MAX_INCIDENTS_LIMIT)
 
         db_p, db_fp = self._sqlite_path_and_fp()
-        cache_key = ("incidents", limit, db_fp)
+        cache_key = ("incidents", limit)
         hit, cached = self.cache.get(cache_key)
-        if hit:
-            cached_incidents, payload_bytes, etag = cached
-            return ServiceResponse(data=cached_incidents, payload_bytes=payload_bytes, etag=etag)
+        if hit and cached[0] == db_fp:
+            return ServiceResponse(data=cached[1], payload_bytes=cached[2], etag=cached[3])
 
         incidents: List[Dict[str, Any]] = []
         store = self._open_ro_store(db_p)
@@ -822,7 +911,16 @@ class DashboardService:
         payload_bytes = json.dumps(incidents, ensure_ascii=False, default=str).encode("utf-8")
         etag = compute_etag(payload_bytes)
         if not (db_p is not None and db_p.exists() and not store_opened):
-            self.cache.set(cache_key, (incidents, payload_bytes, etag))
+            self.cache.set(
+                cache_key,
+                (
+                    db_fp,
+                    self._response_data_for_cache(incidents),
+                    payload_bytes,
+                    etag,
+                ),
+                size=self._cache_entry_size(payload_bytes),
+            )
         return ServiceResponse(data=incidents, payload_bytes=payload_bytes, etag=etag)
 
     def get_wan_ip(
@@ -833,11 +931,10 @@ class DashboardService:
         limit = _parse_positive_limit(effective, MAX_WAN_IP_LIMIT)
 
         db_p, db_fp = self._sqlite_path_and_fp()
-        cache_key = ("wan_ip", limit, db_fp)
+        cache_key = ("wan_ip", limit)
         hit, cached = self.cache.get(cache_key)
-        if hit:
-            cached_data, payload_bytes, etag = cached
-            return ServiceResponse(data=cached_data, payload_bytes=payload_bytes, etag=etag)
+        if hit and cached[0] == db_fp:
+            return ServiceResponse(data=cached[1], payload_bytes=cached[2], etag=cached[3])
 
         latest: Dict[str, Optional[Dict[str, Any]]] = {"v4": None, "v6": None}
         history: List[Dict[str, Any]] = []
@@ -855,5 +952,14 @@ class DashboardService:
         payload_bytes = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
         etag = compute_etag(payload_bytes)
         if not (db_p is not None and db_p.exists() and not store_opened):
-            self.cache.set(cache_key, (data, payload_bytes, etag))
+            self.cache.set(
+                cache_key,
+                (
+                    db_fp,
+                    self._response_data_for_cache(data),
+                    payload_bytes,
+                    etag,
+                ),
+                size=self._cache_entry_size(payload_bytes),
+            )
         return ServiceResponse(data=data, payload_bytes=payload_bytes, etag=etag)

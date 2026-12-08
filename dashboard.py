@@ -35,6 +35,7 @@ from urllib.parse import parse_qs, urlparse
 from router_monitor.cli_utils import add_config_args
 from router_monitor.config import Config, load_config
 from router_monitor.dashboard_service import (
+    DEFAULT_CACHE_MAX_BYTES,
     DEFAULT_CACHE_SIZE,
     DEFAULT_EVENTS_LIMIT,
     DEFAULT_INCIDENTS_LIMIT,
@@ -106,6 +107,7 @@ _WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::", "*"})
 __all__ = [
     "BoundedLRUCache",
     "CSP_POLICY",
+    "DEFAULT_CACHE_MAX_BYTES",
     "DEFAULT_CACHE_SIZE",
     "DEFAULT_EVENTS_LIMIT",
     "DEFAULT_MAX_CONCURRENT",
@@ -471,6 +473,7 @@ class DashboardServer(ThreadingHTTPServer):
         max_concurrent: int = DEFAULT_MAX_CONCURRENT,
         max_connections: Optional[int] = None,
         cache_size: int = DEFAULT_CACHE_SIZE,
+        cache_max_bytes: Optional[int] = DEFAULT_CACHE_MAX_BYTES,
         service: Optional[DashboardService] = None,
     ) -> None:
         host_str = _strip_ipv6_brackets(server_address[0]) if server_address and server_address[0] else ""
@@ -482,7 +485,12 @@ class DashboardServer(ThreadingHTTPServer):
             pass
 
         self.config = config
-        self.service = service or DashboardService(config, cache_size=cache_size)
+        self.service = service or DashboardService(
+            config,
+            cache_size=cache_size,
+            cache_max_bytes=cache_max_bytes,
+            cache_data=False,
+        )
         self.cache = self.service.cache
         self.basic_auth = basic_auth
         self.auth_token = auth_token
@@ -1011,6 +1019,7 @@ def create_server(
     allowed_hosts: Any = _UNSET,
     max_concurrent: int = DEFAULT_MAX_CONCURRENT,
     cache_size: int = DEFAULT_CACHE_SIZE,
+    cache_max_bytes: Optional[int] = DEFAULT_CACHE_MAX_BYTES,
     service: Optional[DashboardService] = None,
 ) -> DashboardServer:
     resolved_basic, resolved_token = resolve_auth_config(
@@ -1039,6 +1048,7 @@ def create_server(
         allow_private_ip_literals=allow_private_ips,
         max_concurrent=max_concurrent,
         cache_size=cache_size,
+        cache_max_bytes=cache_max_bytes,
         service=service,
     )
 

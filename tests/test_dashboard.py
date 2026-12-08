@@ -17,6 +17,7 @@ import dashboard
 from router_monitor import dashboard_service
 from router_monitor.config import Config
 from router_monitor.dashboard_service import (
+    BoundedLRUCache,
     DashboardService,
     ServiceValidationError,
 )
@@ -83,6 +84,7 @@ def test_dashboard_endpoints_and_filtering(tmp_path, monkeypatch):
 
     server, port, thread = _start_server(cfg)
     try:
+        assert server.service.cache_data is False
         base = f"http://127.0.0.1:{port}"
 
         with urllib.request.urlopen(f"{base}/") as resp:
@@ -1545,6 +1547,153 @@ def test_dashboard_service_does_not_cache_transient_db_open_failure(tmp_path):
     # 次回 DB が正常に開ければキャッシュ汚染されず available=True が返る
     res_ok = svc.get_quality_overview().data
     assert res_ok["available"] is True
+
+
+def test_bounded_lru_cache_limits_and_disable():
+    cache = BoundedLRUCache(max_size=2, max_bytes=None)
+    cache.set("a", 1, size=10)
+    cache.set("b", 2, size=10)
+    cache.set("c", 3, size=10)
+    assert len(cache) == 2
+    assert cache.get("a")[0] is False
+    assert cache.get("b")[0] is True
+
+    byte_limited = BoundedLRUCache(max_size=10, max_bytes=10)
+    byte_limited.set("a", 1, size=6)
+    byte_limited.set("b", 2, size=6)
+    assert len(byte_limited) == 1
+    assert byte_limited.total_bytes == 6
+    assert byte_limited.get("b")[0] is True
+
+    disabled = BoundedLRUCache(max_size=0)
+    disabled.set("a", 1, size=1)
+    assert len(disabled) == 0
+    assert disabled.total_bytes == 0
+
+    zero_bytes = BoundedLRUCache(max_size=10, max_bytes=0)
+    zero_bytes.set("a", 1, size=1)
+    assert len(zero_bytes) == 0
+
+
+def test_dashboard_cache_uses_logical_keys_without_growth(tmp_path):
+    cfg = make_config(tmp_path)
+    events_path = Path(cfg.logging.events_path)
+    reboots_path = Path(cfg.logging.reboots_path)
+    events_path.write_text(
+        json.dumps({"timestamp": "2026-12-04T10:00:00+09:00", "event": "router_down"}) + "\n",
+        encoding="utf-8",
+    )
+    reboots_path.write_text(
+        json.dumps({"timestamp": "2026-12-04T10:01:00+09:00", "event": "reboot", "attempt": 1}) + "\n",
+        encoding="utf-8",
+    )
+
+    svc = DashboardService(cfg)
+    base = datetime(2026, 12, 4, 10, 30, 0).astimezone()
+    for i in range(5):
+        svc.get_summary(now=base + timedelta(seconds=i))
+        svc.get_events()
+        svc.get_reboots()
+
+    # summary 3 + events 1 + reboots 1。now が変わっても旧世代は増えない。
+    assert len(svc.cache) == 5
+
+
+def test_dashboard_cache_can_drop_response_dicts(tmp_path):
+    cfg = make_config(tmp_path)
+    Path(cfg.logging.events_path).write_text(
+        json.dumps({"timestamp": "2026-12-04T10:00:00+09:00", "event": "router_down"}) + "\n",
+        encoding="utf-8",
+    )
+    Path(cfg.logging.reboots_path).write_text(
+        json.dumps({"timestamp": "2026-12-04T10:01:00+09:00", "event": "reboot", "attempt": 1}) + "\n",
+        encoding="utf-8",
+    )
+
+    svc = DashboardService(cfg, cache_data=False)
+    first = svc.get_events()
+    assert first.data is not None
+    second = svc.get_events()
+    assert second.data is None
+    assert second.payload_bytes == first.payload_bytes
+    assert second.etag == first.etag
+
+    first_rb = svc.get_reboots()
+    assert first_rb.data is not None
+    second_rb = svc.get_reboots()
+    assert second_rb.data is None
+    assert second_rb.payload_bytes == first_rb.payload_bytes
+
+
+def test_dashboard_cache_invalidates_when_fingerprint_changes(tmp_path):
+    cfg = make_config(tmp_path)
+    events_path = Path(cfg.logging.events_path)
+    events_path.write_text(
+        json.dumps({"timestamp": "2026-12-04T10:00:00+09:00", "event": "router_down"}) + "\n",
+        encoding="utf-8",
+    )
+    svc = DashboardService(cfg)
+
+    first = svc.get_events(raw_mode="notable")
+    assert [e["event"] for e in first.data] == ["router_down"]
+
+    events_path.write_text(
+        json.dumps({"timestamp": "2026-12-04T10:00:00+09:00", "event": "router_down"}) + "\n"
+        + json.dumps({"timestamp": "2026-12-04T10:02:00+09:00", "event": "router_recovered"}) + "\n",
+        encoding="utf-8",
+    )
+    second = svc.get_events(raw_mode="notable")
+    assert [e["event"] for e in second.data] == ["router_recovered", "router_down"]
+    assert second.payload_bytes != first.payload_bytes
+    assert second.etag != first.etag
+
+
+def test_dashboard_cache_disabled_does_not_store(tmp_path):
+    cfg = make_config(tmp_path)
+    Path(cfg.logging.events_path).write_text(
+        json.dumps({"timestamp": "2026-12-04T10:00:00+09:00", "event": "router_down"}) + "\n",
+        encoding="utf-8",
+    )
+    Path(cfg.logging.reboots_path).write_text("", encoding="utf-8")
+
+    svc = DashboardService(cfg, cache_size=0)
+    svc.get_events()
+    svc.get_reboots()
+    assert len(svc.cache) == 0
+
+
+def test_quality_timeseries_cache_uses_logical_key(tmp_path):
+    from router_monitor.storage.sqlite_store import SqliteStore
+
+    cfg = make_config(tmp_path)
+    db_path = tmp_path / "monitor.db"
+    cfg.storage.enabled = True
+    cfg.storage.sqlite_path = str(db_path)
+    base = datetime(2026, 12, 4, 10, 30, 0).astimezone()
+    with SqliteStore(db_path) as st:
+        st.insert_probe_samples(
+            [
+                {
+                    "ts": base.timestamp() - 60,
+                    "probe_type": "icmp_v4",
+                    "target": "1.1.1.1",
+                    "ok": True,
+                    "latency_ms": 12.0,
+                }
+            ]
+        )
+
+    svc = DashboardService(cfg, cache_data=False)
+    first = svc.get_quality_timeseries("icmp_v4", "24h", now=base)
+    assert first.data is not None
+    for seconds in (1, 59, 60, 61, 120):
+        svc.get_quality_timeseries("icmp_v4", "24h", now=base + timedelta(seconds=seconds))
+
+    # probe/range ごとに 1 エントリだけ。now が進んでも旧世代は増えない。
+    assert len(svc.cache) == 1
+    hit = svc.get_quality_timeseries("icmp_v4", "24h", now=base + timedelta(seconds=121))
+    assert hit.data is None
+    assert hit.payload_bytes
 
 
 
