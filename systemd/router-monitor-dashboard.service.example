@@ -15,6 +15,8 @@ Type=simple
 WorkingDirectory=/path/to/router-monitor
 EnvironmentFile=/path/to/router-monitor/.dashboard.env
 Environment=PYTHONUNBUFFERED=1
+# glibc の非メインアリーナ増殖を抑え、接続スレッド増加時の常駐メモリを削減する
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/path/to/router-monitor/.venv/bin/python3 /path/to/router-monitor/dashboard.py \
     --host 127.0.0.1 \
     --port 8089 \

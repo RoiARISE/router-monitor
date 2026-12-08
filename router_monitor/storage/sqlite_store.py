@@ -22,6 +22,11 @@ _log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 
+# SQLite の既定ページキャッシュ (約 2 MiB/接続) は、ダッシュボードのように
+# リクエストごとに接続を開閉する用途では glibc アリーナに残りやすい。
+# 読み書きとも小さめの固定値にして、プロセス常駐メモリを抑える。
+SQLITE_CACHE_SIZE_KIB = -512
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS probe_samples(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -144,6 +149,7 @@ class SqliteStore:
                 check_same_thread=False,
             )
             self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute(f"PRAGMA cache_size={SQLITE_CACHE_SIZE_KIB}")
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if not self.path.exists():
@@ -160,6 +166,7 @@ class SqliteStore:
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute("PRAGMA journal_mode=DELETE")
             self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute(f"PRAGMA cache_size={SQLITE_CACHE_SIZE_KIB}")
             self._init_schema()
         self._conn.row_factory = sqlite3.Row
 

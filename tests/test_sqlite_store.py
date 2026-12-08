@@ -30,6 +30,7 @@ def store(tmp_path):
 def test_schema_and_pragmas(store, tmp_path):
     assert store.schema_version() == 1
     assert store.connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    assert store.connection.execute("PRAGMA cache_size").fetchone()[0] == -512
     names = {r[0] for r in store.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"probe_samples", "hourly_rollups", "daily_rollups", "incidents",
             "wan_ip_history", "reboots", "events"} <= names
@@ -179,6 +180,7 @@ def test_read_only_in_readonly_dir(tmp_path):
         with SqliteStore(db, read_only=True) as r:
             assert len(r.get_latest_samples()) == 1
             assert r.get_latest_wan_ips()[4]["ip_address"] == "1.1.1.1"
+            assert r.connection.execute("PRAGMA cache_size").fetchone()[0] == -512
             with pytest.raises(RuntimeError):
                 r.insert_probe_samples([S(BASE)])
         import sqlite3

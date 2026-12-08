@@ -14,6 +14,8 @@ Type=simple
 WorkingDirectory=/path/to/router-monitor
 ExecStart=/path/to/router-monitor/.venv/bin/python3 /path/to/router-monitor/main.py --config /path/to/router-monitor/config.yaml --env /path/to/router-monitor/.env
 Environment=PYTHONUNBUFFERED=1
+# glibc の非メインアリーナ増殖を抑え、スレッドプール利用時の常駐メモリを削減する
+Environment=MALLOC_ARENA_MAX=2
 
 Restart=always
 RestartSec=10
