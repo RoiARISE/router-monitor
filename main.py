@@ -14,7 +14,9 @@ machines so it stays unit-testable without a real network or HA.
 
 import argparse
 import concurrent.futures
+import ctypes
 import errno
+import gc
 import inspect
 import ipaddress
 import json
@@ -517,6 +519,21 @@ def _persist_cycle_batch(
         syslog.warning("failed to persist cycle batch to sqlite: %s", exc)
 
 
+def _trim_process_memory() -> None:
+    """glibc の malloc_trim(0) が利用可能であれば未参照ヒープページを OS へ返却する。"""
+    gc.collect()
+    if sys.platform != "linux":
+        return
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        trim_fn = getattr(libc, "malloc_trim", None)
+        if trim_fn is not None:
+            trim_fn(0)
+    except Exception:
+        # musl / 非標準 libc 等では存在しないため無視する
+        pass
+
+
 def _run_storage_maintenance(
     store: SqliteStore,
     retention_days: int,
@@ -536,6 +553,8 @@ def _run_storage_maintenance(
         store.compute_hourly_rollups(since_ts=effective_since_ts)
         store.compute_daily_rollups(since_day=effective_since_day)
         store.purge_old_samples(retention_days, vacuum=vacuum)
+        store.shrink_memory()
+        _trim_process_memory()
     except Exception as exc:
         syslog.warning("sqlite maintenance failed: %s", exc)
 

@@ -200,6 +200,16 @@ class SqliteStore:
         with self._lock:
             return self._conn.execute("PRAGMA user_version").fetchone()[0]
 
+    def shrink_memory(self) -> None:
+        """SQLite 接続が保持しているヒープ・ページキャッシュの余剰メモリを解放する。"""
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                self._conn.execute("PRAGMA shrink_memory")
+            except sqlite3.Error as exc:
+                _log.debug("sqlite shrink_memory skipped/failed: %s", exc)
+
     def _write(self) -> None:
         if self.read_only:
             raise RuntimeError("store opened read-only")
@@ -430,6 +440,36 @@ class SqliteStore:
         return self._query("SELECT * FROM wan_ip_history ORDER BY id DESC LIMIT ?", (limit,))
 
     # ---- rollups ----
+    def _query_p95_latency(
+        self,
+        probe_type: str,
+        target: str,
+        low_ts: float,
+        high_ts: Optional[float],
+        lat_count: int,
+    ) -> Optional[float]:
+        """[low_ts, high_ts) 内の有効 RTT (ok!=0 AND latency_ms IS NOT NULL) から nearest-rank P95 を取得する。"""
+        if lat_count <= 0:
+            return None
+        offset = max(0, math.ceil(0.95 * lat_count) - 1)
+        if high_ts is not None:
+            row = self._conn.execute(
+                "SELECT latency_ms FROM probe_samples "
+                "WHERE probe_type = ? AND target = ? AND ts >= ? AND ts < ? "
+                "AND ok != 0 AND latency_ms IS NOT NULL "
+                "ORDER BY latency_ms ASC LIMIT 1 OFFSET ?",
+                (probe_type, target, low_ts, high_ts, offset),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT latency_ms FROM probe_samples "
+                "WHERE probe_type = ? AND target = ? AND ts >= ? "
+                "AND ok != 0 AND latency_ms IS NOT NULL "
+                "ORDER BY latency_ms ASC LIMIT 1 OFFSET ?",
+                (probe_type, target, low_ts, offset),
+            ).fetchone()
+        return float(row[0]) if row is not None and row[0] is not None else None
+
     def compute_hourly_rollups(
         self,
         since_ts: Optional[float] = None,
@@ -437,29 +477,54 @@ class SqliteStore:
     ) -> int:
         """Recompute hourly buckets (UTC-aligned epoch hours) from raw samples; returns bucket count."""
         start = 0 if since_ts is None else int(since_ts // 3600) * 3600
+        end = float(until_ts) if until_ts is not None else None
+
         def run() -> int:
-            groups: Dict[Tuple[int, str, str], List[Tuple[Any, ...]]] = {}
-            if until_ts is not None:
-                cur = self._conn.execute(
-                    "SELECT ts, probe_type, target, ok, latency_ms, loss_pct, jitter_ms "
-                    "FROM probe_samples WHERE ts >= ? AND ts < ?",
-                    (start, float(until_ts)),
-                )
-            else:
-                cur = self._conn.execute(
-                    "SELECT ts, probe_type, target, ok, latency_ms, loss_pct, jitter_ms "
-                    "FROM probe_samples WHERE ts >= ?",
-                    (start,),
-                )
-            for r in cur:
-                groups.setdefault((int(r[0] // 3600) * 3600, r[1], r[2]), []).append(tuple(r[3:]))
-            for key, rows in groups.items():
+            # CAST(x AS INTEGER) は 0 方向切り捨てのため、負の epoch でも床関数と一致するよう調整
+            bucket_expr = (
+                "CASE WHEN ts >= 0 OR CAST(ts / 3600.0 AS INTEGER) * 3600.0 = ts "
+                "THEN CAST(ts / 3600.0 AS INTEGER) * 3600 "
+                "ELSE (CAST(ts / 3600.0 AS INTEGER) - 1) * 3600 END"
+            )
+            where_sql = "WHERE ts >= ? AND ts < ?" if end is not None else "WHERE ts >= ?"
+            params: Tuple[Any, ...] = (start, end) if end is not None else (start,)
+            agg_rows = self._conn.execute(
+                f"SELECT {bucket_expr} AS bucket_ts, probe_type, target, "
+                "COUNT(*), "
+                "SUM(CASE WHEN ok != 0 THEN 1 ELSE 0 END), "
+                "AVG(CASE WHEN ok != 0 THEN latency_ms END), "
+                "COUNT(CASE WHEN ok != 0 THEN latency_ms END), "
+                "MAX(CASE WHEN ok != 0 THEN latency_ms END), "
+                "AVG(loss_pct), AVG(jitter_ms) "
+                f"FROM probe_samples {where_sql} "
+                "GROUP BY bucket_ts, probe_type, target",
+                params,
+            ).fetchall()
+            for r in agg_rows:
+                b_ts = int(r[0])
+                ptype = str(r[1])
+                target = str(r[2])
+                samples_n = int(r[3])
+                ok_cnt = int(r[4] or 0)
+                avg_lat = float(r[5]) if r[5] is not None else None
+                lat_cnt = int(r[6] or 0)
+                max_lat = float(r[7]) if r[7] is not None else None
+                avg_loss = float(r[8]) if r[8] is not None else None
+                avg_jit = float(r[9]) if r[9] is not None else None
+
+                low_ts = max(float(start), float(b_ts))
+                bucket_end = float(b_ts + 3600)
+                high_ts: Optional[float] = min(bucket_end, end) if end is not None else bucket_end
+                p95_lat = self._query_p95_latency(ptype, target, low_ts, high_ts, lat_cnt)
+
                 self._conn.execute(
                     f"INSERT INTO hourly_rollups(bucket_ts, probe_type, target, "
                     f"{','.join(_ROLLUP_COLS)}) VALUES (?,?,?,?,?,?,?,?,?,?) "
                     f"ON CONFLICT DO UPDATE SET {_UPSERT_SET} WHERE excluded.samples >= samples",
-                    key + _aggregate(rows))
-            return len(groups)
+                    (b_ts, ptype, target, samples_n, ok_cnt, avg_lat, p95_lat, max_lat, avg_loss, avg_jit),
+                )
+            return len(agg_rows)
+
         return self._transaction(run)
 
     def compute_daily_rollups(
@@ -476,30 +541,48 @@ class SqliteStore:
         end: Optional[float] = None
         if until_day:
             end = datetime.strptime(until_day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+
         def run() -> int:
-            groups: Dict[Tuple[str, str, str], List[Tuple[Any, ...]]] = {}
-            if end is not None:
-                cur = self._conn.execute(
-                    "SELECT ts, probe_type, target, ok, latency_ms, loss_pct, jitter_ms "
-                    "FROM probe_samples WHERE ts >= ? AND ts < ?",
-                    (start, end),
-                )
-            else:
-                cur = self._conn.execute(
-                    "SELECT ts, probe_type, target, ok, latency_ms, loss_pct, jitter_ms "
-                    "FROM probe_samples WHERE ts >= ?",
-                    (start,),
-                )
-            for r in cur:
-                day = datetime.fromtimestamp(r[0], tz=timezone.utc).strftime("%Y-%m-%d")
-                groups.setdefault((day, r[1], r[2]), []).append(tuple(r[3:]))
-            for key, rows in groups.items():
+            where_sql = "WHERE ts >= ? AND ts < ?" if end is not None else "WHERE ts >= ?"
+            params: Tuple[Any, ...] = (start, end) if end is not None else (start,)
+            agg_rows = self._conn.execute(
+                "SELECT strftime('%Y-%m-%d', ts, 'unixepoch') AS day, probe_type, target, "
+                "COUNT(*), "
+                "SUM(CASE WHEN ok != 0 THEN 1 ELSE 0 END), "
+                "AVG(CASE WHEN ok != 0 THEN latency_ms END), "
+                "COUNT(CASE WHEN ok != 0 THEN latency_ms END), "
+                "MAX(CASE WHEN ok != 0 THEN latency_ms END), "
+                "AVG(loss_pct), AVG(jitter_ms) "
+                f"FROM probe_samples {where_sql} "
+                "GROUP BY day, probe_type, target",
+                params,
+            ).fetchall()
+            for r in agg_rows:
+                day_str = str(r[0])
+                ptype = str(r[1])
+                target = str(r[2])
+                samples_n = int(r[3])
+                ok_cnt = int(r[4] or 0)
+                avg_lat = float(r[5]) if r[5] is not None else None
+                lat_cnt = int(r[6] or 0)
+                max_lat = float(r[7]) if r[7] is not None else None
+                avg_loss = float(r[8]) if r[8] is not None else None
+                avg_jit = float(r[9]) if r[9] is not None else None
+
+                day_start = datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+                low_ts = max(start, day_start)
+                day_end = day_start + 86400.0
+                high_ts: Optional[float] = min(day_end, end) if end is not None else day_end
+                p95_lat = self._query_p95_latency(ptype, target, low_ts, high_ts, lat_cnt)
+
                 self._conn.execute(
                     f"INSERT INTO daily_rollups(day, probe_type, target, "
                     f"{','.join(_ROLLUP_COLS)}) VALUES (?,?,?,?,?,?,?,?,?,?) "
                     f"ON CONFLICT DO UPDATE SET {_UPSERT_SET} WHERE excluded.samples >= samples",
-                    key + _aggregate(rows))
-            return len(groups)
+                    (day_str, ptype, target, samples_n, ok_cnt, avg_lat, p95_lat, max_lat, avg_loss, avg_jit),
+                )
+            return len(agg_rows)
+
         return self._transaction(run)
 
     def purge_old_samples(

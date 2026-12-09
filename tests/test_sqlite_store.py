@@ -426,3 +426,125 @@ def test_get_daily_quality_stats_falls_back_to_daily_rollups_after_purge(tmp_pat
     assert qstats["icmp_v4"]["avg_rtt_ms"] == 12.5
     assert qstats["dns_ext"]["samples"] == 1
     assert qstats["dns_ext"]["avg_ms"] == 18.0
+
+
+def test_sql_rollups_match_reference_aggregate_across_edge_cases(tmp_path):
+    """SQL GROUP BY + nearest-rank P95 が旧 Python _aggregate() と全バケットで一致すること。"""
+    import random
+    from datetime import datetime, timezone
+
+    from router_monitor.storage.sqlite_store import _aggregate
+
+    rng = random.Random(42)
+    db_path = tmp_path / "equiv.db"
+
+    samples = []
+    # P95 境界サイズ (0件ok, 1件, 19件, 20件, 21件, 37件) + 複数プローブ・複数日
+    bucket_configs = [
+        (BASE + 0 * H, "icmp_v4", "1.1.1.1", 0),   # all failures -> lat empty
+        (BASE + 1 * H, "icmp_v4", "1.1.1.1", 1),
+        (BASE + 2 * H, "icmp_v4", "1.1.1.1", 19),
+        (BASE + 3 * H, "icmp_v4", "1.1.1.1", 20),
+        (BASE + 4 * H, "icmp_v4", "1.1.1.1", 21),
+        (BASE + 5 * H, "dns_ext", "8.8.8.8", 37),
+        (BASE + 26 * H, "http", "https://example.net", 15),
+    ]
+    for b_ts, ptype, tgt, ok_n in bucket_configs:
+        for i in range(ok_n):
+            samples.append({
+                "ts": b_ts + i * 10.0 + 0.5,
+                "probe_type": ptype,
+                "target": tgt,
+                "ok": True,
+                "latency_ms": round(rng.uniform(1.0, 250.0), 3) if i % 11 != 10 else None,
+                "loss_pct": 0.0 if i % 5 != 0 else None,
+                "jitter_ms": round(rng.uniform(0.1, 5.0), 3) if i % 3 != 0 else None,
+            })
+        # ok=False (with non-null latency_ms too, ensuring ok=0 latency is ignored)
+        for j in range(3):
+            samples.append({
+                "ts": b_ts + 3000.0 + j,
+                "probe_type": ptype,
+                "target": tgt,
+                "ok": False,
+                "latency_ms": 999.0 if j == 0 else None,
+                "loss_pct": 100.0,
+                "jitter_ms": None,
+            })
+
+    # Reference Python grouping
+    ref_hourly = {}
+    ref_daily = {}
+    for s in samples:
+        row_tuple = (1 if s["ok"] else 0, s["latency_ms"], s["loss_pct"], s["jitter_ms"])
+        hk = (int(s["ts"] // 3600) * 3600, s["probe_type"], s["target"])
+        ref_hourly.setdefault(hk, []).append(row_tuple)
+        day = datetime.fromtimestamp(s["ts"], tz=timezone.utc).strftime("%Y-%m-%d")
+        dk = (day, s["probe_type"], s["target"])
+        ref_daily.setdefault(dk, []).append(row_tuple)
+
+    with SqliteStore(db_path) as st:
+        st.insert_probe_samples(samples)
+        assert st.compute_hourly_rollups() == len(ref_hourly)
+        assert st.compute_daily_rollups() == len(ref_daily)
+
+        for (b_ts, ptype, tgt), rows in ref_hourly.items():
+            exp = _aggregate(rows)
+            got = st.connection.execute(
+                "SELECT samples, ok_count, avg_latency_ms, p95_latency_ms, "
+                "max_latency_ms, avg_loss_pct, avg_jitter_ms "
+                "FROM hourly_rollups WHERE bucket_ts=? AND probe_type=? AND target=?",
+                (b_ts, ptype, tgt),
+            ).fetchone()
+            assert got["samples"] == exp[0]
+            assert got["ok_count"] == exp[1]
+            assert got["avg_latency_ms"] == pytest.approx(exp[2])
+            assert got["p95_latency_ms"] == exp[3]
+            assert got["max_latency_ms"] == exp[4]
+            assert got["avg_loss_pct"] == pytest.approx(exp[5])
+            assert got["avg_jitter_ms"] == pytest.approx(exp[6])
+
+        for (day, ptype, tgt), rows in ref_daily.items():
+            exp = _aggregate(rows)
+            got = st.connection.execute(
+                "SELECT samples, ok_count, avg_latency_ms, p95_latency_ms, "
+                "max_latency_ms, avg_loss_pct, avg_jitter_ms "
+                "FROM daily_rollups WHERE day=? AND probe_type=? AND target=?",
+                (day, ptype, tgt),
+            ).fetchone()
+            assert got["samples"] == exp[0]
+            assert got["ok_count"] == exp[1]
+            assert got["avg_latency_ms"] == pytest.approx(exp[2])
+            assert got["p95_latency_ms"] == exp[3]
+            assert got["max_latency_ms"] == exp[4]
+            assert got["avg_loss_pct"] == pytest.approx(exp[5])
+            assert got["avg_jitter_ms"] == pytest.approx(exp[6])
+
+
+def test_shrink_memory_and_storage_maintenance_trim(tmp_path, monkeypatch):
+    """shrink_memory() が RW/RO/クローズ済みで安全に動作し、_run_storage_maintenance が呼ぶこと。"""
+    import main as main_mod
+
+    db_path = tmp_path / "maint.db"
+    with SqliteStore(db_path) as st:
+        st.insert_probe_samples([S(BASE + i, lat=float(i + 1)) for i in range(10)])
+        st.shrink_memory()
+
+    with SqliteStore(db_path, read_only=True) as ro:
+        ro.shrink_memory()
+    ro.shrink_memory()  # closed store is a safe no-op
+
+    calls = []
+    orig_shrink = SqliteStore.shrink_memory
+    monkeypatch.setattr(
+        SqliteStore,
+        "shrink_memory",
+        lambda self: (calls.append("shrink"), orig_shrink(self))[1],
+    )
+    monkeypatch.setattr(main_mod, "_trim_process_memory", lambda: calls.append("trim"))
+
+    with SqliteStore(db_path) as st2:
+        main_mod._run_storage_maintenance(st2, retention_days=30, since_ts=BASE, vacuum=False)
+
+    assert "shrink" in calls
+    assert "trim" in calls
